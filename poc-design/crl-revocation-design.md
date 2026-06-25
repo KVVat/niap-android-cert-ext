@@ -8,11 +8,47 @@ This document details the architectural design for executing out-of-band Certifi
 
 Under the strict NIAP validation profile, online revocation verification (OCSP or CRL) is mandatory. However, CRL files are historically distributed over unencrypted HTTP (to avoid circular dependency loops during TLS establishment).
 
-If an application enforces strict network security by setting `cleartextTrafficPermitted="false"`, the standard Java security platform blocks all HTTP traffic from the application process. This directly prevents standard CRL retrieval, causing valid connections to fail with revocation status unknown errors.
+If an application enforces strict network security by setting `cleartextTrafficPermitted="false"`, the standard Android network stack blocks all plaintext HTTP traffic from the application process. This directly prevents standard CRL retrieval, causing valid connections to fail with revocation status unknown errors.
 
-### Key Benefits of this Design
-* **Compatibility with Legacy Servers**: Many enterprise and legacy server infrastructures support CRL-based revocation checks but are not yet configured for OCSP. By enabling safe CRL retrieval, we prevent these servers from being incorrectly blocked under the `niap-strict` profile.
-* **Intranet & Air-gapped Environment Support**: In closed internal networks (common in government or defense sectors), local CRL distribution servers are heavily utilized instead of public OCSP responders. The whitelist configuration allows administrators to target local HTTP CRL repositories safely.
+### 1.1 Why CRL Fails on Stock Android (Execution & Failure Point)
+
+When an application attempts to connect to a secure TLS server, the verification flow enters the following path, which ultimately fails under stock Android:
+
+1. **Verification Trigger**: During the TLS handshake, `Conscrypt` calls the platform's `NetworkSecurityTrustManager.checkServerTrusted()`.
+2. **Revocation Check**: The trust manager delegates to the platform's `CertPathValidator` (PKIX validation engine). If a certificate in the chain does not support OCSP (lacks the AIA OCSP extension) or if OCSP fails, the validator falls back to checking the **CRL Distribution Points (CDP)** extension in the certificate.
+3. **HTTP Fetch Attempt**: The internal Java/Android cert-path engine attempts to resolve the `http://...` URL found in the CDP by opening a plaintext HTTP connection via standard socket APIs.
+4. **Cleartext Block (The Failure Point)**:
+   * **Location**: **`libcore.io.BlockGuardOs`** (at the socket creation layer) and **`android.security.NetworkSecurityPolicy`**.
+   * **Behavior**: Before the socket connection is established, the platform's `BlockGuard` checks if cleartext traffic is permitted. Since `cleartextTrafficPermitted="false"` is active for the app, `BlockGuard` intercepts the plaintext socket creation and immediately throws a **`java.io.IOException`** (with a message like `Cleartext HTTP traffic to crl.example.com not permitted`).
+5. **TLS Abort**:
+   * **Location**: **`com.android.org.conscrypt`** (JSSE Provider).
+   * **Behavior**: Because the CRL download was blocked, `CertPathValidator` cannot determine the revocation status. Under the strict NIAP profile (where soft-failing is prohibited via `Option.NO_FALLBACK`), the validation fails, throwing a `CertPathValidatorException`. Conscrypt catches this, aborts the TLS handshake, and throws a **`javax.net.ssl.SSLHandshakeException`** to the calling application.
+
+### 1.2 The Security Dilemma of `cleartextTrafficPermitted`
+
+A naive solution to this problem would be to configure a domain-level exception in the app's `network-security-config.xml`:
+
+```xml
+<!-- DANGEROUS / NON-COMPLIANT BYPASS -->
+<domain-config cleartextTrafficPermitted="true">
+    <domain>crl.service.gov</domain>
+</domain-config>
+```
+
+However, this approach is **highly insecure** and fails NIAP security guidelines for the following reasons:
+* **Arbitrary Cleartext Risk**: Setting `cleartextTrafficPermitted="true"` for a domain permits **any** plaintext HTTP traffic to that domain originating from the application. If the application is compromised or contains a malicious dependency, it could use this exception as a **covert channel for data exfiltration**, sending sensitive user data via raw HTTP POST/GET requests to the whitelisted domain.
+* **Lack of Traffic Scoping**: The platform's `NetworkSecurityConfig` only scopes cleartext permission by *hostname*, not by *protocol payload*. It cannot guarantee that the HTTP traffic is restricted *only* to downloading static DER-encoded CRL files.
+* **Compliance Violation**: Allowing arbitrary cleartext connections to any domain violates the strict transport security requirements of the MDF PP.
+
+### 1.3 The Solution: Protocol-Specific Out-of-Band Delegation
+
+To resolve this dilemma, we need a mechanism that **allows only CRL-specific downloads** to pass through, without widening the application's cleartext attack surface.
+
+Our design achieves this by **delegating the CRL retrieval to the privileged system service (`cert-manager-system`)**:
+1. The application's process space remains **strictly sandboxed** with `cleartextTrafficPermitted="false"`, preventing all raw HTTP egress.
+2. The TLS socket engine (`Conscrypt`) extracts the CDP URL and forwards it via secure Binder IPC to `cert-manager-system`.
+3. The daemon (which runs under a system context and is exempt from app-level network security policies) downloads the CRL and streams the raw bytes back to Conscrypt via a `ParcelFileDescriptor`.
+4. This ensures that **the only plaintext HTTP traffic allowed is the retrieval of static CRLs by a trusted system daemon**, and the application process itself remains completely blocked from initiating any plaintext communication.
 
 ---
 

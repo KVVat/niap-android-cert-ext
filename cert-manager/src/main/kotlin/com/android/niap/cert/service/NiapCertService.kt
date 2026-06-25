@@ -23,6 +23,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.android.niap.cert.manager.EnrollmentRequest
 import com.android.niap.cert.manager.IEnrollmentCallback
@@ -32,6 +33,7 @@ import com.android.niap.cert.service.engine.KeyStoreEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.io.File
 
 class NiapCertService : Service() {
 
@@ -124,6 +126,98 @@ class NiapCertService : Service() {
             requireNotNull(alias) { "alias must not be null" }
             requireNotNull(digestBytes) { "digestBytes must not be null" }
             return keyStoreEngine.sign(alias, digestBytes)
+        }
+
+        /**
+         * Downloads the CRL from [url] out-of-band and returns a ParcelFileDescriptor.
+         * Exempt from application-level network security policy cleartext blocks.
+         */
+        override fun fetchCrl(url: String?): ParcelFileDescriptor? {
+            if (url.isNullOrEmpty()) {
+                Log.e("NiapCertService", "fetchCrl: URL is null or empty")
+                return null
+            }
+            Log.d("NiapCertService", "fetchCrl: Out-of-band request for URL: $url")
+            return try {
+                downloadAndCacheCrl(url)
+            } catch (e: Exception) {
+                Log.e("NiapCertService", "Failed to fetch CRL for $url: ${e.message}", e)
+                null
+            }
+        }
+    }
+
+    private fun downloadAndCacheCrl(urlString: String): ParcelFileDescriptor? {
+        val url = java.net.URL(urlString)
+        val cacheDir = File(cacheDir, "crl_cache")
+        if (!cacheDir.exists()) {
+            cacheDir.mkdirs()
+        }
+        val safeName = urlString.hashCode().toString() + ".crl"
+        val cachedFile = File(cacheDir, safeName)
+
+        // 1. Check cache validity
+        if (cachedFile.exists()) {
+            val cachedCrl = loadCrlFromFile(cachedFile)
+            if (cachedCrl != null && cachedCrl.nextUpdate != null && java.util.Date().before(cachedCrl.nextUpdate)) {
+                Log.d("NiapCertService", "Returning cached CRL for: $urlString (valid until ${cachedCrl.nextUpdate})")
+                return ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+        }
+
+        // 2. Fetch over HTTP
+        Log.d("NiapCertService", "Downloading fresh CRL from: $urlString")
+        val conn = url.openConnection() as java.net.HttpURLConnection
+        conn.connectTimeout = 5000
+        conn.readTimeout = 5000
+        conn.instanceFollowRedirects = true
+        val code = conn.responseCode
+        if (code != java.net.HttpURLConnection.HTTP_OK) {
+            Log.e("NiapCertService", "HTTP error $code fetching CRL from $urlString")
+            return null
+        }
+
+        val tempFile = File.createTempFile("crl_", "_tmp", cacheDir)
+        try {
+            conn.inputStream.use { input ->
+                java.io.FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+
+            // 3. Validate CRL structure
+            val parsedCrl = loadCrlFromFile(tempFile)
+            if (parsedCrl == null) {
+                Log.e("NiapCertService", "Downloaded data is not a valid X.509 CRL from $urlString")
+                tempFile.delete()
+                return null
+            }
+
+            // 4. Atomically swap temp to cached file
+            if (cachedFile.exists()) {
+                cachedFile.delete()
+            }
+            tempFile.renameTo(cachedFile)
+
+            Log.d("NiapCertService", "Successfully cached CRL from $urlString (valid until ${parsedCrl.nextUpdate})")
+            return ParcelFileDescriptor.open(cachedFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        } catch (e: Exception) {
+            Log.e("NiapCertService", "Error during CRL downloading/saving: ${e.message}", e)
+            if (tempFile.exists()) {
+                tempFile.delete()
+            }
+            return null
+        }
+    }
+
+    private fun loadCrlFromFile(file: File): java.security.cert.X509CRL? {
+        return try {
+            val factory = java.security.cert.CertificateFactory.getInstance("X.509")
+            file.inputStream().use {
+                factory.generateCRL(it) as java.security.cert.X509CRL
+            }
+        } catch (e: Exception) {
+            null
         }
     }
 

@@ -17,6 +17,7 @@
 package com.android.niap.cert.manager;
 
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import com.android.niap.cert.manager.IEnrollmentCallback;
 import com.android.niap.cert.manager.IRevocationCallback;
 
@@ -53,4 +54,10 @@ interface INiapCertManager {
      * The service acts as a signing oracle; callers own the TLS/HTTP flow.
      */
     byte[] sign(String alias, in byte[] digestBytes);
+
+    /**
+     * Downloads the CRL from [url] out-of-band and returns a ParcelFileDescriptor.
+     * Exempt from application-level network security policy cleartext blocks.
+     */
+    ParcelFileDescriptor fetchCrl(String url);
 }

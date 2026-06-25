@@ -120,10 +120,10 @@ index 7144aecf7..564340195 100644
          return mDisableCT;
      }
 diff --git a/nsc/src/android/security/net/config/NetworkSecurityConfig.java b/nsc/src/android/security/net/config/NetworkSecurityConfig.java
-index 929c6178d..c5b48571b 100644
+index 929c6178d..80f29c550 100644
 --- a/nsc/src/android/security/net/config/NetworkSecurityConfig.java
 +++ b/nsc/src/android/security/net/config/NetworkSecurityConfig.java
-@@ -75,6 +75,20 @@ public final class NetworkSecurityConfig {
+@@ -75,6 +75,22 @@ public final class NetworkSecurityConfig {
      private final boolean mHstsEnforced;
      private final boolean mCertificateTransparencyVerificationRequired;
      private final int mDomainEncryptionMode;
@@ -141,14 +141,17 @@ index 929c6178d..c5b48571b 100644
 +    private final boolean mEnforceEku;
 +    private final String mRequiredEku;
 +    private final boolean mEnforceCaConstraints;
++    private final boolean mCrlCheckingEnabled;
++    private final Set<Domain> mCrlEndpointWhitelist;
      private final PinSet mPins;
      private final List<CertificatesEntryRef> mCertificatesEntryRefs;
      private Set<TrustAnchor> mAnchors;
-@@ -84,12 +98,41 @@ public final class NetworkSecurityConfig {
+@@ -84,12 +100,45 @@ public final class NetworkSecurityConfig {
  
      private NetworkSecurityConfig(boolean cleartextTrafficPermitted, boolean hstsEnforced,
                                    boolean certificateTransparencyVerificationRequired,
 -                                  int domainEncryptionMode, PinSet pins,
+-                                  List<CertificatesEntryRef> certificatesEntryRefs) {
 +                                  int domainEncryptionMode,
 +                                  String securityProfile,
 +                                  String estServerUrl,
@@ -165,7 +168,9 @@ index 929c6178d..c5b48571b 100644
 +                                  String requiredEku,
 +                                  boolean enforceCaConstraints,
 +                                  PinSet pins,
-                                   List<CertificatesEntryRef> certificatesEntryRefs) {
++                                  List<CertificatesEntryRef> certificatesEntryRefs,
++                                  boolean crlCheckingEnabled,
++                                  Set<Domain> crlEndpointWhitelist) {
          mCleartextTrafficPermitted = cleartextTrafficPermitted;
          mHstsEnforced = hstsEnforced;
          mCertificateTransparencyVerificationRequired = certificateTransparencyVerificationRequired;
@@ -184,10 +189,12 @@ index 929c6178d..c5b48571b 100644
 +        mEnforceEku = enforceEku;
 +        mRequiredEku = requiredEku;
 +        mEnforceCaConstraints = enforceCaConstraints;
++        mCrlCheckingEnabled = crlCheckingEnabled;
++        mCrlEndpointWhitelist = crlEndpointWhitelist;
          mPins = pins;
          mCertificatesEntryRefs = certificatesEntryRefs;
          // Sort the certificates entry refs so that all entries that override pins come before
-@@ -154,6 +197,63 @@ public final class NetworkSecurityConfig {
+@@ -154,6 +203,71 @@ public final class NetworkSecurityConfig {
          return mDomainEncryptionMode;
      }
  
@@ -244,6 +251,14 @@ index 929c6178d..c5b48571b 100644
 +        return mRequiredEku;
 +    }
 +
++    public boolean getCrlCheckingEnabled() {
++        return mCrlCheckingEnabled;
++    }
++
++    public Set<Domain> getCrlEndpointWhitelist() {
++        return mCrlEndpointWhitelist;
++    }
++
 +    public boolean getEnforceCaConstraints() {
 +        return mEnforceCaConstraints;
 +    }
@@ -251,7 +266,7 @@ index 929c6178d..c5b48571b 100644
      public PinSet getPins() {
          return mPins;
      }
-@@ -313,6 +413,32 @@ public final class NetworkSecurityConfig {
+@@ -313,6 +427,36 @@ public final class NetworkSecurityConfig {
          private int mDomainEncryptionMode = defaultDomainEncryptionMode();
          private boolean mDomainEncryptionModeSet = false;
          private Builder mParentBuilder;
@@ -281,10 +296,14 @@ index 929c6178d..c5b48571b 100644
 +        private boolean mNiapMinRsaKeySizeSet = false;
 +        private String mNiapPkixRevocationMode = "strict";
 +        private boolean mNiapPkixRevocationModeSet = false;
++        private boolean mCrlCheckingEnabled = false;
++        private boolean mCrlCheckingEnabledSet = false;
++        private Set<Domain> mCrlEndpointWhitelist;
++        private boolean mCrlEndpointWhitelistSet = false;
  
          /**
           * Sets the parent {@code Builder} for this {@code Builder}.
-@@ -470,17 +596,286 @@ public final class NetworkSecurityConfig {
+@@ -470,17 +614,322 @@ public final class NetworkSecurityConfig {
              return defaultDomainEncryptionMode();
          }
  
@@ -511,6 +530,38 @@ index 929c6178d..c5b48571b 100644
 +            return "strict";
 +        }
 +
++        public Builder setCrlCheckingEnabled(boolean enabled) {
++            mCrlCheckingEnabled = enabled;
++            mCrlCheckingEnabledSet = true;
++            return this;
++        }
++
++        private boolean getEffectiveCrlCheckingEnabled() {
++            if (mCrlCheckingEnabledSet) {
++                return mCrlCheckingEnabled;
++            }
++            if (mParentBuilder != null) {
++                return mParentBuilder.getEffectiveCrlCheckingEnabled();
++            }
++            return false;
++        }
++
++        public Builder setCrlEndpointWhitelist(Set<Domain> whitelist) {
++            mCrlEndpointWhitelist = whitelist;
++            mCrlEndpointWhitelistSet = true;
++            return this;
++        }
++
++        private Set<Domain> getEffectiveCrlEndpointWhitelist() {
++            if (mCrlEndpointWhitelistSet) {
++                return mCrlEndpointWhitelist;
++            }
++            if (mParentBuilder != null) {
++                return mParentBuilder.getEffectiveCrlEndpointWhitelist();
++            }
++            return java.util.Collections.emptySet();
++        }
++
          public NetworkSecurityConfig build() {
              boolean cleartextPermitted = getEffectiveCleartextTrafficPermitted();
              boolean hstsEnforced = getEffectiveHstsEnforced();
@@ -531,6 +582,8 @@ index 929c6178d..c5b48571b 100644
 +            boolean enforceEku = getEffectiveEnforceEku();
 +            String requiredEku = getEffectiveRequiredEku();
 +            boolean enforceCaConstraints = getEffectiveEnforceCaConstraints();
++            boolean crlCheckingEnabled = getEffectiveCrlCheckingEnabled();
++            Set<Domain> crlEndpointWhitelist = getEffectiveCrlEndpointWhitelist();
              PinSet pinSet = getEffectivePinSet();
              List<CertificatesEntryRef> entryRefs = getEffectiveCertificatesEntryRefs();
 -            return new NetworkSecurityConfig(cleartextPermitted, hstsEnforced,
@@ -570,7 +623,9 @@ index 929c6178d..c5b48571b 100644
 +                    requiredEku,
 +                    enforceCaConstraints,
 +                    pinSet,
-+                    entryRefs);
++                    entryRefs,
++                    crlCheckingEnabled,
++                    crlEndpointWhitelist);
          }
      }
  }
@@ -917,7 +972,7 @@ index 000000000..2cd77c3c5
 +    }
 +}
 diff --git a/nsc/src/android/security/net/config/NetworkSecurityTrustManager.java b/nsc/src/android/security/net/config/NetworkSecurityTrustManager.java
-index e5b268092..890d9af9f 100644
+index e5b268092..c4369c65c 100644
 --- a/nsc/src/android/security/net/config/NetworkSecurityTrustManager.java
 +++ b/nsc/src/android/security/net/config/NetworkSecurityTrustManager.java
 @@ -28,6 +28,7 @@ import java.security.KeyStore;
@@ -928,7 +983,23 @@ index e5b268092..890d9af9f 100644
  import java.util.List;
  import java.util.Map;
  import java.util.Set;
-@@ -95,6 +96,7 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
+@@ -35,6 +36,15 @@ import java.util.Set;
+ import javax.net.ssl.SSLEngine;
+ import javax.net.ssl.X509ExtendedTrustManager;
+ 
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.ServiceConnection;
++import android.os.IBinder;
++import android.os.ParcelFileDescriptor;
++import com.android.niap.cert.manager.INiapCertManager;
++import java.security.cert.X509CRL;
++
+ /**
+  * {@link X509ExtendedTrustManager} that implements the trust anchor and pinning for a
+  * given {@link NetworkSecurityConfig}.
+@@ -95,6 +105,7 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
          List<X509Certificate> trustedChain =
                  mDelegate.getTrustedChainForServer(certs, authType, socket);
          checkPins(trustedChain);
@@ -936,7 +1007,7 @@ index e5b268092..890d9af9f 100644
      }
  
      @Override
-@@ -103,6 +105,7 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
+@@ -103,6 +114,7 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
          List<X509Certificate> trustedChain =
                  mDelegate.getTrustedChainForServer(certs, authType, engine);
          checkPins(trustedChain);
@@ -944,7 +1015,7 @@ index e5b268092..890d9af9f 100644
      }
  
      /**
-@@ -114,6 +117,7 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
+@@ -114,6 +126,7 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
                                                      String host) throws CertificateException {
          List<X509Certificate> trustedChain = mDelegate.checkServerTrusted(certs, authType, host);
          checkPins(trustedChain);
@@ -952,7 +1023,7 @@ index e5b268092..890d9af9f 100644
          return trustedChain;
      }
  
-@@ -127,6 +131,7 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
+@@ -127,6 +140,7 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
          List<X509Certificate> trustedChain =
                  mDelegate.checkServerTrusted(certs, ocspData, tlsSctData, authType, host);
          checkPins(trustedChain);
@@ -960,7 +1031,7 @@ index e5b268092..890d9af9f 100644
          return trustedChain;
      }
  
-@@ -211,4 +216,268 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
+@@ -211,4 +225,458 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
              mDelegate.handleTrustStorageUpdate();
          }
      }
@@ -1210,6 +1281,61 @@ index e5b268092..890d9af9f 100644
 +                return;
 +            }
 +            params.setRevocationEnabled(true);
++
++            // Fetch CRLs out-of-band if enabled
++            if (mNetworkSecurityConfig.getCrlCheckingEnabled()) {
++                android.util.Log.i("NetworkSecurityTrustManager", "Host: " + peerHost + " | CRL checking enabled, fetching CRLs...");
++                List<X509CRL> fetchedCrls = new java.util.ArrayList<>();
++                for (X509Certificate cert : leafCerts) {
++                    List<String> crlUrls = getCrlUrls(cert);
++                    for (String urlString : crlUrls) {
++                        try {
++                            java.net.URL url = new java.net.URL(urlString);
++                            String urlHost = url.getHost();
++                            if (!isHostWhitelisted(urlHost, mNetworkSecurityConfig.getCrlEndpointWhitelist())) {
++                                String errorMsg = "Host: " + peerHost + " | CRL endpoint " + urlString + " is not whitelisted in Network Security Config";
++                                android.util.Log.e("NetworkSecurityTrustManager", "NIAP Violation: " + errorMsg);
++                                throw new java.security.cert.CertPathValidatorException(errorMsg);
++                            }
++                            
++                            Context context = getCurrentApplicationContext();
++                            if (context == null) {
++                                android.util.Log.w("NetworkSecurityTrustManager", "No application context, cannot bind to cert-manager-system daemon");
++                                continue;
++                            }
++                            INiapCertManager service = getService(context);
++                            if (service == null) {
++                                android.util.Log.w("NetworkSecurityTrustManager", "Failed to bind to cert-manager-system daemon for CRL download");
++                                continue;
++                            }
++                            android.util.Log.d("NetworkSecurityTrustManager", "Requesting daemon to fetch CRL: " + urlString);
++                            ParcelFileDescriptor pfd = service.fetchCrl(urlString);
++                            if (pfd != null) {
++                                X509CRL crl = loadCrlFromFd(pfd);
++                                fetchedCrls.add(crl);
++                            } else {
++                                android.util.Log.w("NetworkSecurityTrustManager", "Daemon returned null descriptor for CRL: " + urlString);
++                            }
++                        } catch (Exception e) {
++                            android.util.Log.e("NetworkSecurityTrustManager", "Error fetching CRL from " + urlString, e);
++                            if (e instanceof java.security.cert.CertPathValidatorException) {
++                                throw (java.security.cert.CertPathValidatorException) e;
++                            }
++                        }
++                    }
++                }
++                if (!fetchedCrls.isEmpty()) {
++                    java.security.cert.CollectionCertStoreParameters storeParams =
++                            new java.security.cert.CollectionCertStoreParameters(fetchedCrls);
++                    java.security.cert.CertStore store =
++                            java.security.cert.CertStore.getInstance("Collection", storeParams);
++                    params.addCertStore(store);
++                    android.util.Log.i("NetworkSecurityTrustManager", "Host: " + peerHost + " | Successfully added " + fetchedCrls.size() + " CRLs to PKIX validation parameters");
++                } else {
++                    android.util.Log.w("NetworkSecurityTrustManager", "Host: " + peerHost + " | CRL checking enabled but zero CRLs were successfully fetched");
++                }
++            }
++
 +            java.security.cert.PKIXRevocationChecker checker = (java.security.cert.PKIXRevocationChecker) cpv.getRevocationChecker();
 +            if ("lax".equals(mode)) {
 +                checker.setOptions(java.util.EnumSet.of(
@@ -1226,6 +1352,141 @@ index e5b268092..890d9af9f 100644
 +            String msg = "Host: " + peerHost + " | Revocation check failed: " + e.getMessage();
 +            android.util.Log.e("NetworkSecurityTrustManager", "NIAP Violation: " + msg, e);
 +            throw new CertificateException("NIAP profile: " + msg, new java.security.cert.CertPathValidatorException(msg, e));
++        }
++    }
++
++    private static List<String> getCrlUrls(X509Certificate cert) {
++        List<String> urls = new java.util.ArrayList<>();
++        byte[] extVal = cert.getExtensionValue("2.5.29.31"); // OID for CRL Distribution Points
++        if (extVal == null) {
++            return urls;
++        }
++        byte[] httpPrefix = "http://".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
++        byte[] httpsPrefix = "https://".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
++
++        scanForPrefix(extVal, httpPrefix, urls);
++        scanForPrefix(extVal, httpsPrefix, urls);
++        return urls;
++    }
++
++    private static void scanForPrefix(byte[] extVal, byte[] prefix, List<String> urls) {
++        for (int i = 0; i <= extVal.length - prefix.length; i++) {
++            boolean match = true;
++            for (int j = 0; j < prefix.length; j++) {
++                if (extVal[i + j] != prefix[j]) {
++                    match = false;
++                     break;
++                }
++            }
++            if (match) {
++                if (i >= 2 && extVal[i - 2] == (byte) 0x86) {
++                    int len = extVal[i - 1] & 0xff;
++                    if (i + len <= extVal.length) {
++                        String url = new String(extVal, i, len, java.nio.charset.StandardCharsets.US_ASCII);
++                        urls.add(url);
++                    }
++                } else {
++                    int end = i;
++                    while (end < extVal.length) {
++                        byte b = extVal[end];
++                        if (b >= 32 && b <= 126) {
++                            end++;
++                        } else {
++                            break;
++                        }
++                    }
++                    if (end > i) {
++                        String url = new String(extVal, i, end - i, java.nio.charset.StandardCharsets.US_ASCII);
++                        urls.add(url);
++                    }
++                }
++            }
++        }
++    }
++
++    private static boolean isHostWhitelisted(String hostname, Set<Domain> whitelist) {
++        if (whitelist == null || whitelist.isEmpty()) {
++            return false;
++        }
++        hostname = hostname.toLowerCase(java.util.Locale.US);
++        if (hostname.endsWith(".")) {
++            hostname = hostname.substring(0, hostname.length() - 1);
++        }
++        for (Domain domain : whitelist) {
++            if (domain.hostname.equals(hostname)) {
++                return true;
++            }
++            if (domain.subdomainsIncluded && hostname.endsWith(domain.hostname)) {
++                int dotIdx = hostname.length() - domain.hostname.length() - 1;
++                if (dotIdx >= 0 && hostname.charAt(dotIdx) == '.') {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    private static X509CRL loadCrlFromFd(ParcelFileDescriptor pfd) throws CertificateException {
++        try (ParcelFileDescriptor.AutoCloseInputStream is = new ParcelFileDescriptor.AutoCloseInputStream(pfd)) {
++            java.security.cert.CertificateFactory factory = java.security.cert.CertificateFactory.getInstance("X.509");
++            return (X509CRL) factory.generateCRL(is);
++        } catch (Exception e) {
++            throw new CertificateException("Failed to load/parse CRL from daemon", e);
++        }
++    }
++
++    private static final Object sLock = new Object();
++    private static INiapCertManager sService = null;
++
++    private static INiapCertManager getService(Context context) {
++        synchronized (sLock) {
++            if (sService != null && sService.asBinder().isBinderAlive()) {
++                return sService;
++            }
++            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
++            final INiapCertManager[] serviceHolder = new INiapCertManager[1];
++            ServiceConnection connection = new ServiceConnection() {
++                @Override
++                public void onServiceConnected(ComponentName name, IBinder binder) {
++                    serviceHolder[0] = INiapCertManager.Stub.asInterface(binder);
++                    latch.countDown();
++                }
++                @Override
++                public void onServiceDisconnected(ComponentName name) {
++                    synchronized (sLock) {
++                        sService = null;
++                    }
++                }
++            };
++            Intent intent = new Intent("com.android.niap.cert.manager.INiapCertManager");
++            intent.setPackage("com.android.niap.cert.service");
++            boolean bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE);
++            if (!bound) {
++                android.util.Log.e("NetworkSecurityTrustManager", "Failed to bind to cert-manager-system");
++                return null;
++            }
++            try {
++                if (latch.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
++                    sService = serviceHolder[0];
++                    return sService;
++                } else {
++                    android.util.Log.e("NetworkSecurityTrustManager", "Timeout waiting for cert-manager-system connection");
++                }
++            } catch (InterruptedException e) {
++                android.util.Log.e("NetworkSecurityTrustManager", "Interrupted waiting for connection", e);
++            }
++            return null;
++        }
++    }
++
++    private static Context getCurrentApplicationContext() {
++        try {
++            Class<?> activityThreadClass = Class.forName("android.app.ActivityThread");
++            java.lang.reflect.Method currentApplicationMethod = activityThreadClass.getMethod("currentApplication");
++            return (Context) currentApplicationMethod.invoke(null);
++        } catch (Exception e) {
++            android.util.Log.e("NetworkSecurityTrustManager", "Failed to retrieve application context via reflection", e);
++            return null;
 +        }
 +    }
  }
@@ -1444,10 +1705,10 @@ index 000000000..b8f6479e5
 +    }
 +}
 diff --git a/nsc/src/android/security/net/config/XmlConfigSource.java b/nsc/src/android/security/net/config/XmlConfigSource.java
-index 46b0e44a4..46ff7fda0 100644
+index 46b0e44a4..f5ac6e2dc 100644
 --- a/nsc/src/android/security/net/config/XmlConfigSource.java
 +++ b/nsc/src/android/security/net/config/XmlConfigSource.java
-@@ -336,6 +336,121 @@ public class XmlConfigSource implements ConfigSource {
+@@ -336,6 +336,143 @@ public class XmlConfigSource implements ConfigSource {
                              "domainEncryption not allowed in " + getConfigString(configType));
                  }
                  builder.setDomainEncryptionMode(parseDomainEncryptionMode(parser));
@@ -1566,10 +1827,32 @@ index 46b0e44a4..46ff7fda0 100644
 +                parser.next();
 +                builder.setNiapPkixRevocationMode(parser.getText().trim());
 +                XmlUtils.skipCurrentTag(parser);
++            } else if ("crl-checking-enabled".equals(tagName)) {
++                if (configType != CONFIG_BASE && configType != CONFIG_DOMAIN) {
++                    throw new ParserException(parser, "crl-checking-enabled not allowed in " + getConfigString(configType));
++                }
++                parser.next();
++                builder.setCrlCheckingEnabled(Boolean.parseBoolean(parser.getText().trim()));
++                XmlUtils.skipCurrentTag(parser);
++            } else if ("crl-endpoint-whitelist".equals(tagName)) {
++                if (configType != CONFIG_BASE && configType != CONFIG_DOMAIN) {
++                    throw new ParserException(parser, "crl-endpoint-whitelist not allowed in " + getConfigString(configType));
++                }
++                Set<Domain> whitelistDomains = new java.util.HashSet<>();
++                Set<String> seenWhitelistDomains = new java.util.HashSet<>();
++                int listDepth = parser.getDepth();
++                while (XmlUtils.nextElementWithin(parser, listDepth)) {
++                    if ("domain".equals(parser.getName())) {
++                        whitelistDomains.add(parseDomain(parser, seenWhitelistDomains));
++                    } else {
++                        XmlUtils.skipCurrentTag(parser);
++                    }
++                }
++                builder.setCrlEndpointWhitelist(whitelistDomains);
              } else {
                  XmlUtils.skipCurrentTag(parser);
              }
-@@ -487,6 +602,49 @@ public class XmlConfigSource implements ConfigSource {
+@@ -487,6 +624,49 @@ public class XmlConfigSource implements ConfigSource {
          return debugConfigBuilder;
      }
  
