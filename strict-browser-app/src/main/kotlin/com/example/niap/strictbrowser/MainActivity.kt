@@ -99,8 +99,13 @@ class MainActivity : Activity() {
         }
         setContentView(webView)
         
-        // load google.com first and it should work by domain-config
-        webView.loadUrl("https://google.com")
+        val openUrl = intent.getStringExtra("openurl")
+        if (openUrl != null) {
+            webView.loadUrl(openUrl)
+        } else {
+            // load google.com first and it should work by domain-config
+            webView.loadUrl("https://google.com")
+        }
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {

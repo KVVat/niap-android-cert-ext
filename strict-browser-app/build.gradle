@@ -32,3 +32,28 @@ android {
 dependencies {
     implementation(project(":cert-lib"))
 }
+
+// --- Auto-Copy APK to TestBed Core Resources ---
+tasks.register("copyApkToCore", Copy) {
+    description = "Copies the generated APK to the TestBed Core resources directory."
+    from(layout.buildDirectory.dir("outputs/apk/debug"))
+    include("*-debug.apk")
+    
+    def coreResourcesDir = file("${rootProject.projectDir}/../testbed-core/composeApp/resources")
+    if (!coreResourcesDir.exists()) {
+        coreResourcesDir.mkdirs()
+    }
+    into(coreResourcesDir)
+    
+    rename { String fileName -> "strict-browser-app-debug.apk" }
+    
+    doLast {
+        println("✅ APK copied to: ${coreResourcesDir.absolutePath}")
+    }
+}
+
+tasks.configureEach { task ->
+    if (task.name == "assemble" || task.name == "assembleDebug") {
+        task.finalizedBy("copyApkToCore")
+    }
+}

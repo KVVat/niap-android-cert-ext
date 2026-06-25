@@ -5,6 +5,11 @@
     <!-- By default, all domains are strictly validated under NIAP rules -->
     <base-config>
         <security-profile name="niap-strict" />
+        <crl-checking-enabled>true</crl-checking-enabled>
+        <crl-endpoint-whitelist>
+            <domain>127.0.0.1</domain>
+            <domain includeSubdomains="true">crl.service.gov</domain>
+        </crl-endpoint-whitelist>
     </base-config>
 
     <!-- Google.com: Needs signature algorithm and RSA key size looseness, and no revocation checks -->

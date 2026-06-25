@@ -49,10 +49,10 @@ index c309c7891..0e0f7de96 100644
 +    },
 +}
 diff --git a/android/src/main/java/org/conscrypt/Platform.java b/android/src/main/java/org/conscrypt/Platform.java
-index b28c6d327..3c2c1f6fb 100644
+index b28c6d327..7d4d4d183 100644
 --- a/android/src/main/java/org/conscrypt/Platform.java
 +++ b/android/src/main/java/org/conscrypt/Platform.java
-@@ -978,4 +978,14 @@ final public class Platform {
+@@ -978,4 +978,23 @@ final public class Platform {
      public static boolean isSdkGreater(int sdk) {
          return Build.VERSION.SDK_INT > sdk;
      }
@@ -61,10 +61,19 @@ index b28c6d327..3c2c1f6fb 100644
 +        if (km == null) {
 +            return null;
 +        }
-+        if (km instanceof android.security.net.config.NetworkSecurityKeyManager) {
++        try {
++            Class<?> clazz = Class.forName("android.security.net.config.NetworkSecurityKeyManager");
++            if (clazz.isInstance(km)) {
++                return km;
++            }
++            java.lang.reflect.Constructor<?> constructor = clazz.getConstructor(javax.net.ssl.X509KeyManager.class);
++            return (javax.net.ssl.X509KeyManager) constructor.newInstance(km);
++        } catch (ClassNotFoundException e) {
++            return km;
++        } catch (Exception e) {
++            android.util.Log.e("Conscrypt", "Failed to wrap KeyManager", e);
 +            return km;
 +        }
-+        return new android.security.net.config.NetworkSecurityKeyManager(km);
 +    }
  }
 diff --git a/common/src/main/java/org/conscrypt/SSLParametersImpl.java b/common/src/main/java/org/conscrypt/SSLParametersImpl.java
@@ -1916,10 +1925,10 @@ index 9f99a80f7..fa413bbb9 100644
 +    }
  }
 diff --git a/platform/src/main/java/org/conscrypt/Platform.java b/platform/src/main/java/org/conscrypt/Platform.java
-index 82d65b12a..1835a02b6 100644
+index 82d65b12a..36ad78515 100644
 --- a/platform/src/main/java/org/conscrypt/Platform.java
 +++ b/platform/src/main/java/org/conscrypt/Platform.java
-@@ -728,4 +728,14 @@ final public class Platform {
+@@ -728,4 +728,23 @@ final public class Platform {
              throw new RuntimeException(e);
          }
      }
@@ -1928,9 +1937,18 @@ index 82d65b12a..1835a02b6 100644
 +        if (km == null) {
 +            return null;
 +        }
-+        if (km instanceof android.security.net.config.NetworkSecurityKeyManager) {
++        try {
++            Class<?> clazz = Class.forName("android.security.net.config.NetworkSecurityKeyManager");
++            if (clazz.isInstance(km)) {
++                return km;
++            }
++            java.lang.reflect.Constructor<?> constructor = clazz.getConstructor(javax.net.ssl.X509KeyManager.class);
++            return (javax.net.ssl.X509KeyManager) constructor.newInstance(km);
++        } catch (ClassNotFoundException e) {
++            return km;
++        } catch (Exception e) {
++            android.util.Log.e("Conscrypt", "Failed to wrap KeyManager", e);
 +            return km;
 +        }
-+        return new android.security.net.config.NetworkSecurityKeyManager(km);
 +    }
  }
