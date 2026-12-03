@@ -36,18 +36,31 @@ class MainActivity : AppCompatActivity() {
         val url = intent.getStringExtra("openurl") ?: "https://www.google.com"
         val type = intent.getStringExtra("type") ?: "http"
         val caB64 = intent.getStringExtra("ca_b64")
+        val clientP12B64 = intent.getStringExtra("client_p12_b64")
+        val clientP12Pass = intent.getStringExtra("client_p12_pass") ?: "changeit"
+        val repeat = (intent.getStringExtra("repeat")?.toIntOrNull()
+            ?: intent.getIntExtra("repeat", 1)).coerceAtLeast(1)
         val buildId = "v${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_SHA}, ${BuildConfig.BUILD_TIME})"
         Log.i("TestApp", "Build: $buildId")
         Log.d("TestApp", "Build Time: ${BuildConfig.BUILD_TIME}")
-        Log.d("TestApp", "URL to test: $url with type: $type")
+        Log.d(
+            "TestApp",
+            "URL to test: $url with type: $type repeat=$repeat " +
+                "hasCa=${!caB64.isNullOrEmpty()} hasClientCert=${!clientP12B64.isNullOrEmpty()}"
+        )
         
-        textView.text = "Build: $buildId\nTesting $url using $type..."
+        textView.text = "Build: $buildId\nTesting $url using $type (repeat=$repeat)..."
 
         val dataBuilder = Data.Builder()
             .putString("url", url)
             .putString("type", type)
+            .putInt("repeat", repeat)
         if (!caB64.isNullOrEmpty()) {
             dataBuilder.putString("ca_b64", caB64)
+        }
+        if (!clientP12B64.isNullOrEmpty()) {
+            dataBuilder.putString("client_p12_b64", clientP12B64)
+            dataBuilder.putString("client_p12_pass", clientP12Pass)
         }
         val data = dataBuilder.build()
 
