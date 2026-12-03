@@ -9,8 +9,9 @@ Reusable host-side OpenSSL + `adb` test harness for reproducing and verifying NI
 | `gen_pki.sh` | Generates a NIAP-compliant P-384 / `ecdsa-with-SHA384` server PKI, five stapled OCSP responses (`good`, `revoked`, `badsigner`, `corrupt`, `good-sha256`), a client CA + client leaf (`client.p12`), and single-line base64 files for `am start` extras. |
 | `run_case.sh` | Runs a single test case (`http` or `okhttp3`) against `openssl s_server -www -trace`, captures PID-scoped `logcat`, and prints a one-line machine-parsable summary. |
 | `run_resumption.sh` | Keeps one `openssl s_server` alive across multiple launches (`LAUNCHES=N`) or an in-app repeat (`REPEAT=N`), reporting per-connection `pre_shared_key`, `session_ticket`, `session_id`, and server reuse. |
-| `run_matrix.sh` | Executes the full case matrix across `http` and `okhttp3`, compares results to `expected_fixed.tsv`, and writes a Markdown report to `out/matrix_report.md`. |
-| `expected_fixed.tsv` | Target behavior matrix (`case`, `s_server_args`, `expected`, `notes`) after all NIAP resubmission fixes. |
+| `run_matrix.sh` | Executes the full case matrix across `http` and `okhttp3`, auto-selects the expected profile from `ro.build.version.sdk` (`expected_fixed_api36.tsv` for API ≤ 36, `expected_fixed.tsv` for API 37+), and writes a Markdown report to `out/matrix_report.md`. |
+| `expected_fixed.tsv` | Target behavior matrix for **Android 17+ (API 37+)** where `ExtendedSSLSession.getStatusResponses()` is public API (TLS 1.2 + TLS 1.3 enabled). |
+| `expected_fixed_api36.tsv` | Target behavior matrix for **Android 16 and below (API ≤ 36)** where `cert-lib` runs in TLS-1.2-only mode and reads stapled OCSP responses from the plaintext TLS 1.2 `CertificateStatus` message. |
 
 Generated artifacts (PKI, logs, reports) are placed under `tools/tls-lab-repro/out/`, which is git-ignored.
 
@@ -92,7 +93,19 @@ LAUNCHES=2 ./tools/tls-lab-repro/run_resumption.sh resumption-tls12 okhttp3 -- \
 SERIAL=<device-serial> ./tools/tls-lab-repro/run_matrix.sh
 ```
 
-The script exits `0` only if every case across both `http` and `okhttp3` matches `expected_fixed.tsv`.
+`run_matrix.sh` automatically queries `adb shell getprop ro.build.version.sdk` on the target device and selects the matching expected profile:
+- **API ≤ 36 (Android 16 and below)**: `expected_fixed_api36.tsv` (TLS 1.2 only; `baseline-good-staple` negotiates TLS 1.2, `tls13-chacha-only` and `tls13-aes128-only` fail with `protocol_version`, `resumption-repeat` resumes TLS 1.2).
+- **API 37+ (Android 17 and above)**: `expected_fixed.tsv` (TLS 1.2 + TLS 1.3; `baseline-good-staple` negotiates TLS 1.3, `tls13-aes128-only` returns `200`, `tls13-chacha-only` fails on unapproved cipher selection).
+
+You can override the automatic selection with `EXPECTED=` (either `api36`, `api37`, or a path to a custom TSV file; `EXPECTED_FILE=` is also accepted as an alias):
+
+```bash
+# Explicitly select the API <= 36 profile or a custom TSV
+EXPECTED=api36 ./tools/tls-lab-repro/run_matrix.sh
+EXPECTED=/path/to/custom.tsv ./tools/tls-lab-repro/run_matrix.sh
+```
+
+The selected profile and device API level are recorded at the top of `out/matrix_report.md`. The script exits `0` only if every case across both `http` and `okhttp3` matches the selected expected table.
 
 ---
 
@@ -112,6 +125,7 @@ The script exits `0` only if every case across both `http` and `okhttp3` matches
 | `REPEAT` | *(unset)* | In-app repeat count (`-e repeat N`) for `run_resumption.sh` |
 | `LAUNCHES` | `2` (or `1` if `REPEAT` is set) | Sequential app launches for `run_resumption.sh` |
 | `TYPES` | `http okhttp3` | Client stacks tested by `run_matrix.sh` |
+| `EXPECTED` | *(auto-detected from `ro.build.version.sdk`)* | Override expected profile (`api36`, `api37`) or TSV path (`EXPECTED_FILE` is also supported as an alias) |
 
 ---
 

@@ -1,14 +1,17 @@
 #!/bin/bash
 # Runs the full TLS reproduction matrix across both HTTP stacks (http, okhttp3),
-# compares each result against expected_fixed.tsv, and writes a Markdown report
-# to $OUT/matrix_report.md.
+# compares each result against the expected TSV for the device's Android API
+# level (expected_fixed_api36.tsv for API <= 36, expected_fixed.tsv for API 37+),
+# and writes a Markdown report to $OUT/matrix_report.md.
 #
 # Usage:
 #   run_matrix.sh
 #
 # Environment variables:
 #   TYPES              Space-separated client types (default: "http okhttp3")
-#   EXPECTED_FILE      TSV file with expected outcomes (default: <script_dir>/expected_fixed.tsv)
+#   EXPECTED           Override expected profile ("api36", "api37") or TSV file path
+#                      (default: auto-selected from adb shell getprop ro.build.version.sdk)
+#   EXPECTED_FILE      Alias for EXPECTED (file path or profile name)
 #   OUT                Output directory (default: <script_dir>/out)
 #   PKI_DIR            PKI directory (default: $OUT/pki)
 #   REPORT_FILE        Markdown report path (default: $OUT/matrix_report.md)
@@ -19,10 +22,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ADB="${ADB:-adb}"
+SERIAL="${SERIAL:-}"
 OUT="${OUT:-$SCRIPT_DIR/out}"
 PKI_DIR="${PKI_DIR:-$OUT/pki}"
 LOG_DIR="${LOG_DIR:-$OUT/logs}"
-EXPECTED_FILE="${EXPECTED_FILE:-$SCRIPT_DIR/expected_fixed.tsv}"
 REPORT_FILE="${REPORT_FILE:-$OUT/matrix_report.md}"
 TYPES="${TYPES:-http okhttp3}"
 P12_PASS="${P12_PASS:-changeit}"
@@ -30,10 +34,60 @@ RESUMPTION_REPEAT="${RESUMPTION_REPEAT:-2}"
 
 export OUT PKI_DIR LOG_DIR P12_PASS
 
+ADB_CMD=("$ADB")
+if [ -n "$SERIAL" ]; then
+  ADB_CMD+=(-s "$SERIAL")
+fi
+
+run_to() {
+  local secs="$1"
+  shift
+  perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
+}
+
+DEVICE_SDK="$(run_to 10 "${ADB_CMD[@]}" shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r\n ' || true)"
+EXPECTED_OVERRIDE="${EXPECTED:-${EXPECTED_FILE:-}}"
+
+if [ -n "$EXPECTED_OVERRIDE" ]; then
+  case "$EXPECTED_OVERRIDE" in
+    api36)
+      EXPECTED_FILE="$SCRIPT_DIR/expected_fixed_api36.tsv"
+      EXPECTED_PROFILE="api36 (override; TLS 1.2 only)"
+      ;;
+    api37|api37+|default)
+      EXPECTED_FILE="$SCRIPT_DIR/expected_fixed.tsv"
+      EXPECTED_PROFILE="api37+ (override; TLS 1.2 + 1.3)"
+      ;;
+    *)
+      EXPECTED_FILE="$EXPECTED_OVERRIDE"
+      EXPECTED_PROFILE="custom override ($(basename "$EXPECTED_FILE"))"
+      ;;
+  esac
+else
+  case "$DEVICE_SDK" in
+    ''|*[!0-9]*)
+      echo "WARNING: Could not detect device SDK via adb getprop ro.build.version.sdk (got '${DEVICE_SDK:-<empty>}'); defaulting to expected_fixed.tsv (API 37+ profile)." >&2
+      EXPECTED_FILE="$SCRIPT_DIR/expected_fixed.tsv"
+      EXPECTED_PROFILE="api37+ (fallback; SDK detection failed)"
+      ;;
+    *)
+      if [ "$DEVICE_SDK" -le 36 ]; then
+        EXPECTED_FILE="$SCRIPT_DIR/expected_fixed_api36.tsv"
+        EXPECTED_PROFILE="api36 (auto-detected SDK $DEVICE_SDK <= 36; TLS 1.2 only)"
+      else
+        EXPECTED_FILE="$SCRIPT_DIR/expected_fixed.tsv"
+        EXPECTED_PROFILE="api37+ (auto-detected SDK $DEVICE_SDK >= 37; TLS 1.2 + 1.3)"
+      fi
+      ;;
+  esac
+fi
+
 if [ ! -f "$EXPECTED_FILE" ]; then
   echo "ERROR: Expected matrix file not found: $EXPECTED_FILE" >&2
   exit 1
 fi
+
+echo "Using expected profile: $EXPECTED_PROFILE ($EXPECTED_FILE)"
 
 if [ ! -f "$PKI_DIR/ca.b64" ] || [ ! -f "$PKI_DIR/client.p12.b64" ]; then
   echo "PKI not found in $PKI_DIR; generating with gen_pki.sh..."
@@ -143,6 +197,8 @@ done 3< "$EXPECTED_FILE"
   echo "# TLS Lab Reproduction Matrix Report"
   echo ""
   echo "- **Generated (UTC)**: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  echo "- **Device API Level**: \`${DEVICE_SDK:-unknown}\`"
+  echo "- **Expected Profile**: \`$EXPECTED_PROFILE\`"
   echo "- **Expected Table**: \`$EXPECTED_FILE\`"
   echo "- **Device Serial**: \`${SERIAL:-<default adb device>}\`"
   echo "- **Port**: \`${PORT:-9443}\`"
