@@ -36,11 +36,12 @@ class MainActivity : AppCompatActivity() {
         val url = intent.getStringExtra("openurl") ?: "https://www.google.com"
         val type = intent.getStringExtra("type") ?: "http"
         val caB64 = intent.getStringExtra("ca_b64")
-        val buildTime = "2026-05-15 16:19"
-        Log.d("TestApp", "Build Time: $buildTime")
+        val buildId = "v${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_SHA}, ${BuildConfig.BUILD_TIME})"
+        Log.i("TestApp", "Build: $buildId")
+        Log.d("TestApp", "Build Time: ${BuildConfig.BUILD_TIME}")
         Log.d("TestApp", "URL to test: $url with type: $type")
         
-        textView.text = "Build Time: $buildTime\nTesting $url using $type..."
+        textView.text = "Build: $buildId\nTesting $url using $type..."
 
         val dataBuilder = Data.Builder()
             .putString("url", url)
@@ -66,9 +67,9 @@ class MainActivity : AppCompatActivity() {
                         val status = workInfo.state.name
                         val error = workInfo.outputData.getString("error")
                         if (error != null) {
-                            textView.text = "Result: $status\nError: $error"
+                            textView.text = "Build: $buildId\nResult: $status\nError: $error"
                         } else {
-                            textView.text = "Result: $status"
+                            textView.text = "Build: $buildId\nResult: $status"
                         }
                     }
                 }

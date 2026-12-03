@@ -15,11 +15,36 @@
  */
 
 import java.io.File
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val gitShortSha: String = run {
+    val gitMarker = File(rootDir, ".git")
+    if (!gitMarker.exists()) {
+        "unknown"
+    } else {
+        try {
+            val proc = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
+                .directory(rootDir)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            if (proc.waitFor() == 0 && out.isNotEmpty()) out else "unknown"
+        } catch (_: Exception) {
+            "unknown"
+        }
+    }
+}
+
+val buildTimestamp: String = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'UTC'")
+    .withZone(ZoneOffset.UTC)
+    .format(Instant.now())
 
 android {
     namespace = "com.example.niap.cert.ext.testapp"
@@ -29,13 +54,17 @@ android {
         applicationId = "com.example.niap.cert.ext.testapp"
         minSdk = 32
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1.0"
+
+        buildConfigField("String", "BUILD_TIME", "\"$buildTimestamp\"")
+        buildConfigField("String", "GIT_SHA", "\"$gitShortSha\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures {
+        buildConfig = true
         viewBinding = true
     }
 
