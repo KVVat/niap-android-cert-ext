@@ -105,6 +105,12 @@ EXPECTED=api36 ./tools/tls-lab-repro/run_matrix.sh
 EXPECTED=/path/to/custom.tsv ./tools/tls-lab-repro/run_matrix.sh
 ```
 
+To verify the Android 16 (API ≤ 36) TLS 1.2 wire-capture OCSP path on an Android 17+ device (debuggable `validator-test-app` builds only), pass the test-only `force_tls12_wire` extra together with `EXPECTED=api36`:
+
+```bash
+EXTRA_EXTRAS="-e force_tls12_wire true" EXPECTED=api36 ./tools/tls-lab-repro/run_matrix.sh
+```
+
 The selected profile and device API level are recorded at the top of `out/matrix_report.md`. The script exits `0` only if every case across both `http` and `okhttp3` matches the selected expected table.
 
 ---
