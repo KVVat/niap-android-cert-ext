@@ -158,20 +158,54 @@ class ValidatorTestConfigTest {
     }
 
     @Test
-    fun formatUiRequestSummaryIncludesAllFields() {
-        val line = ValidatorTestConfig.formatUiRequestSummary(
+    fun formatUiRequestSummaryIncludesAllFieldsAndResumptionModes() {
+        val tls13Resumed = ValidatorTestConfig.formatUiRequestSummary(
+            index = 2,
+            total = 2,
+            responseCode = 200,
+            protocol = "TLSv1.3",
+            cipher = "TLS_AES_256_GCM_SHA384",
+            sessionIdHex = "",
+            resumption = ResumptionResult(ResumptionStatus.RESUMED, ResumptionMethod.PSK)
+        )
+        assertTrue(tls13Resumed.contains("[2/2] HTTP 200"))
+        assertTrue(tls13Resumed.contains("protocol=TLSv1.3"))
+        assertTrue(tls13Resumed.contains("cipher=TLS_AES_256_GCM_SHA384"))
+        assertTrue(tls13Resumed.contains("sessionId=(none)"))
+        assertTrue(tls13Resumed.contains("resumed=true (TLS 1.3 PSK)"))
+
+        val tls12Resumed = ValidatorTestConfig.formatUiRequestSummary(
             index = 2,
             total = 2,
             responseCode = 200,
             protocol = "TLSv1.2",
             cipher = "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
             sessionIdHex = "aabbcc",
-            resumed = true
+            resumption = ResumptionResult(ResumptionStatus.RESUMED, ResumptionMethod.SESSION_ID)
         )
-        assertTrue(line.contains("[2/2] HTTP 200"))
-        assertTrue(line.contains("protocol=TLSv1.2"))
-        assertTrue(line.contains("cipher=TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"))
-        assertTrue(line.contains("sessionId=aabbcc"))
-        assertTrue(line.contains("resumed=true"))
+        assertTrue(tls12Resumed.contains("sessionId=aabbcc"))
+        assertTrue(tls12Resumed.contains("resumed=true (TLS 1.2 session ID)"))
+
+        val notResumed = ValidatorTestConfig.formatUiRequestSummary(
+            index = 1,
+            total = 2,
+            responseCode = 200,
+            protocol = "TLSv1.3",
+            cipher = "TLS_AES_128_GCM_SHA256",
+            sessionIdHex = "",
+            resumption = ResumptionResult(ResumptionStatus.NOT_RESUMED, ResumptionMethod.NONE)
+        )
+        assertTrue(notResumed.contains("resumed=false"))
+
+        val unknown = ValidatorTestConfig.formatUiRequestSummary(
+            index = 1,
+            total = 1,
+            responseCode = 200,
+            protocol = "TLSv1.3",
+            cipher = "TLS_AES_128_GCM_SHA256",
+            sessionIdHex = "",
+            resumption = ResumptionResult(ResumptionStatus.UNKNOWN, ResumptionMethod.UNKNOWN)
+        )
+        assertTrue(unknown.contains("resumed=unknown"))
     }
 }

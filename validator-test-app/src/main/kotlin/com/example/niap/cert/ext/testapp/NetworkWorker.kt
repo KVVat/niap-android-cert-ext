@@ -84,13 +84,13 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
             val clientP12Bytes = loadCredentialBytes(clientP12B64, clientP12Path, "PKCS#12")
             val clientKeyManager = clientP12Bytes?.let { loadClientKeyManager(it, clientP12Pass) }
 
-            var prevSnapshot: SessionSnapshot? = null
             var lastResponseCode = -1
 
             if (type == TestRequestConfig.TYPE_OKHTTP3) {
                 Log.d("NetworkWorker", "Configuring OkHttp")
                 val capturedSession = AtomicReference<SSLSession?>(null)
-                val client = helper.configureOkHttp(
+                val lastSniffer = AtomicReference<TlsHandshakeSniffer?>(null)
+                val baseClient = helper.configureOkHttp(
                     builder = OkHttpClient.Builder(),
                     trustAnchors = newTrustAnchors(),
                     keyManager = clientKeyManager
@@ -100,10 +100,22 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
                     capturedSession.set(session)
                     true
                 }.build()
+                val trustManager = checkNotNull(baseClient.x509TrustManager) {
+                    "OkHttp X509TrustManager was not configured"
+                }
+                val client = baseClient.newBuilder()
+                    .sslSocketFactory(
+                        ResumptionSniffingSSLSocketFactory(baseClient.sslSocketFactory) { sniffer ->
+                            lastSniffer.set(sniffer)
+                        },
+                        trustManager
+                    )
+                    .build()
                 Log.d("NetworkWorker", "OkHttp configured")
 
                 for (i in 1..repeat) {
                     capturedSession.set(null)
+                    lastSniffer.set(null)
                     val request = Request.Builder()
                         .url(urlString)
                         .header("Connection", "close")
@@ -114,12 +126,13 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
                         lastResponseCode = response.code
                         // Drain body so TLS 1.3 post-handshake NewSessionTicket records are processed.
                         response.body?.bytes()
-                        prevSnapshot = recordRequestResult(
+                        val resumption = lastSniffer.get()?.result() ?: UNKNOWN_RESUMPTION
+                        recordRequestResult(
                             index = i,
                             total = repeat,
                             responseCode = lastResponseCode,
                             session = capturedSession.get(),
-                            prevSnapshot = prevSnapshot,
+                            resumption = resumption,
                             summaries = requestSummaries
                         )
                     }
@@ -132,11 +145,17 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
                 val url = URL(urlString)
                 for (i in 1..repeat) {
                     var capturedSession: SSLSession? = null
+                    val lastSniffer = AtomicReference<TlsHandshakeSniffer?>(null)
                     val connection = helper.openConnection(
                         url = url,
                         trustAnchors = newTrustAnchors(),
                         keyManager = clientKeyManager
                     )
+                    connection.sslSocketFactory = ResumptionSniffingSSLSocketFactory(
+                        connection.sslSocketFactory
+                    ) { sniffer ->
+                        lastSniffer.set(sniffer)
+                    }
                     connection.hostnameVerifier = HostnameVerifier { hostname, session ->
                         Log.d("NetworkWorker", "Verifying hostname: $hostname")
                         helper.checkHostname(hostname, session)
@@ -161,12 +180,13 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
                         } catch (_: Exception) {
                             // Ignore body read errors once status code is obtained.
                         }
-                        prevSnapshot = recordRequestResult(
+                        val resumption = lastSniffer.get()?.result() ?: UNKNOWN_RESUMPTION
+                        recordRequestResult(
                             index = i,
                             total = repeat,
                             responseCode = lastResponseCode,
                             session = capturedSession,
-                            prevSnapshot = prevSnapshot,
+                            resumption = resumption,
                             summaries = requestSummaries
                         )
                     } finally {
@@ -227,19 +247,16 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
         total: Int,
         responseCode: Int,
         session: SSLSession?,
-        prevSnapshot: SessionSnapshot?,
+        resumption: ResumptionResult,
         summaries: MutableList<String>
-    ): SessionSnapshot {
+    ) {
         val snapshot = captureSessionSnapshot(session)
-        val resumed = prevSnapshot != null &&
-            snapshot.sessionIdHex.isNotEmpty() &&
-            snapshot.sessionIdHex == prevSnapshot.sessionIdHex &&
-            snapshot.creationTime == prevSnapshot.creationTime
         Log.d(
             "NetworkWorker",
             "Request $index/$total: Response Code: $responseCode " +
                 "protocol=${snapshot.protocol} cipher=${snapshot.cipher} " +
-                "sessionId=${snapshot.sessionIdHex} created=${snapshot.creationTime} resumed=$resumed"
+                "sessionId=${snapshot.sessionIdHex} created=${snapshot.creationTime} " +
+                "resumed=${resumption.status.logValue} resumption=${resumption.method.logValue}"
         )
         summaries.add(
             ValidatorTestConfig.formatUiRequestSummary(
@@ -249,7 +266,7 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
                 protocol = snapshot.protocol,
                 cipher = snapshot.cipher,
                 sessionIdHex = snapshot.sessionIdHex,
-                resumed = resumed
+                resumption = resumption
             )
         )
         setProgressAsync(
@@ -257,7 +274,6 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
                 .putStringArray(ValidatorTestConfig.KEY_RESULTS, boundedResults(summaries))
                 .build()
         )
-        return snapshot
     }
 
     private fun buildResultOutput(
@@ -307,5 +323,9 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
         private const val DEFAULT_P12_PASSWORD = TestRequestConfig.DEFAULT_P12_PASSWORD
         private const val MAX_RESULTS_CHARS = 6000
         private const val MAX_ERROR_CHARS = 2000
+        private val UNKNOWN_RESUMPTION = ResumptionResult(
+            status = ResumptionStatus.UNKNOWN,
+            method = ResumptionMethod.UNKNOWN
+        )
     }
 }
