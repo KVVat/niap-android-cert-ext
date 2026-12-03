@@ -31,15 +31,25 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
- * [SSLSocketFactory] wrapper that applies cipher suite constraints and verifies mandatory
- * TLS handshake extensions such as Extended Master Secret (EMS, RFC 7627 / FCS_TLSC_EXT.1)
- * on the underlying socket stream while keeping platform Conscrypt [SSLSocket] instances intact.
+ * [SSLSocketFactory] wrapper that enforces protocol versions, cipher suite allowlists
+ * (for both TLS 1.2 and TLS 1.3), and mandatory TLS handshake extensions such as
+ * Extended Master Secret (EMS, RFC 7627 / FCS_TLSC_EXT.1) on the underlying socket stream
+ * while keeping platform Conscrypt [SSLSocket] instances intact.
  */
 class VerifiableSSLSocketFactory(
     private val delegate: SSLSocketFactory,
-    private val allowedCipherSuites: Array<String>? = null,
-    private val requireExtendedMasterSecret: Boolean = true
+    private val allowedCipherSuites: Array<String>? = NiapTlsPolicy.DEFAULT_SUITE_NAMES,
+    private val requireExtendedMasterSecret: Boolean = true,
+    private val enabledProtocols: Array<String> = NiapTlsPolicy.DEFAULT_PROTOCOLS
 ) : SSLSocketFactory() {
+
+    private val allowTls13: Boolean = enabledProtocols.any { it == "TLSv1.3" }
+
+    private val allowedCipherCodePoints: Set<Int>? =
+        allowedCipherSuites?.let { NiapTlsPolicy.codePointsForNames(it, allowTls13) }
+
+    private val needsInterposition: Boolean =
+        requireExtendedMasterSecret || allowedCipherCodePoints != null
 
     override fun getDefaultCipherSuites(): Array<String> =
         allowedCipherSuites ?: delegate.defaultCipherSuites
@@ -49,12 +59,13 @@ class VerifiableSSLSocketFactory(
 
     override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket {
         requireNotNull(s) { "Underlying socket must not be null" }
-        val raw = if (requireExtendedMasterSecret && s !is VerifiableRawSocket) {
-            VerifiableRawSocket(s)
+        val raw = if (needsInterposition && s !is VerifiableRawSocket) {
+            VerifiableRawSocket(s, requireExtendedMasterSecret, allowedCipherCodePoints)
         } else {
             s
         }
-        return (delegate.createSocket(raw, host, port, autoClose) as SSLSocket).also(::applyCiphers)
+        return (delegate.createSocket(raw, host, port, autoClose) as SSLSocket)
+            .also(::applySocketPolicy)
     }
 
     override fun createSocket(host: String?, port: Int): Socket =
@@ -81,8 +92,8 @@ class VerifiableSSLSocketFactory(
         port: Int,
         fallback: () -> Socket
     ): Socket {
-        if (!requireExtendedMasterSecret) {
-            return (fallback() as SSLSocket).also(::applyCiphers)
+        if (!needsInterposition) {
+            return (fallback() as SSLSocket).also(::applySocketPolicy)
         }
         val raw = rawFactory()
         return try {
@@ -93,9 +104,18 @@ class VerifiableSSLSocketFactory(
         }
     }
 
-    private fun applyCiphers(sslSocket: SSLSocket) {
+    private fun applySocketPolicy(sslSocket: SSLSocket) {
+        val supportedProtos = sslSocket.supportedProtocols.toSet()
+        val targetProtos = enabledProtocols.filter { it in supportedProtos }.toTypedArray()
+        if (targetProtos.isNotEmpty()) {
+            sslSocket.enabledProtocols = targetProtos
+        }
         if (allowedCipherSuites != null) {
-            sslSocket.enabledCipherSuites = allowedCipherSuites
+            val supportedCiphers = sslSocket.supportedCipherSuites.toSet()
+            val targetCiphers = allowedCipherSuites.filter { it in supportedCiphers }.toTypedArray()
+            if (targetCiphers.isNotEmpty()) {
+                sslSocket.enabledCipherSuites = targetCiphers
+            }
         }
     }
 }
@@ -117,12 +137,17 @@ internal object ServerHelloValidator {
 
     sealed interface Result {
         data object NeedMoreBytes : Result
-        data object HelloRetryRequest : Result
+        data class HelloRetryRequest(val consumedBytes: Int) : Result
         data object PassThrough : Result
         data class Reject(val reason: String) : Result
     }
 
-    fun inspect(wire: ByteArray, allowCcs: Boolean = false): Result {
+    fun inspect(
+        wire: ByteArray,
+        allowCcs: Boolean = false,
+        requireEms: Boolean = true,
+        allowedCipherSuites: Set<Int>? = null
+    ): Result {
         if (wire.size > MAX_PRE_HELLO_BYTES) {
             return Result.Reject("Pre-ServerHello data exceeded $MAX_PRE_HELLO_BYTES bytes")
         }
@@ -136,7 +161,10 @@ internal object ServerHelloValidator {
             when (type) {
                 0x16 -> { // Handshake
                     if (avail > 0) hsBuf.write(wire, off + 5, avail)
-                    if (hasCompleteFirstMessage(hsBuf) || avail < len) break
+                    if (hasCompleteFirstMessage(hsBuf) || avail < len) {
+                        if (avail == len) off += 5 + len
+                        break
+                    }
                 }
                 0x15 -> { // Alert
                     if (avail < 2) return Result.NeedMoreBytes
@@ -160,16 +188,29 @@ internal object ServerHelloValidator {
         if (hsLen > MAX_PRE_HELLO_BYTES) return Result.Reject("Excessive ServerHello length: $hsLen")
         if (hs.size < 4 + hsLen) return Result.NeedMoreBytes
 
-        return checkServerHello(hs.copyOfRange(4, 4 + hsLen))
+        return checkServerHello(
+            body = hs.copyOfRange(4, 4 + hsLen),
+            consumedBytes = off,
+            requireEms = requireEms,
+            allowedCipherSuites = allowedCipherSuites
+        )
     }
 
-    private fun checkServerHello(body: ByteArray): Result {
+    private fun checkServerHello(
+        body: ByteArray,
+        consumedBytes: Int,
+        requireEms: Boolean,
+        allowedCipherSuites: Set<Int>?
+    ): Result {
         if (body.size < 38) return Result.Reject("Malformed ServerHello: length=${body.size}")
         val legacyVer = u16(body, 0)
         val isHrr = body.copyOfRange(2, 34).contentEquals(HRR_RANDOM)
         val sidLen = body[34].toInt() and 0xFF
-        var pos = 35 + sidLen + 3
+        val cipherOff = 35 + sidLen
+        var pos = cipherOff + 3
         if (sidLen > 32 || pos > body.size) return Result.Reject("Malformed ServerHello session_id")
+
+        val cipherSuite = u16(body, cipherOff)
 
         var hasEms = false
         var supportedVer: Int? = null
@@ -201,11 +242,18 @@ internal object ServerHelloValidator {
             }
         }
 
+        if (allowedCipherSuites != null && cipherSuite !in allowedCipherSuites) {
+            return Result.Reject(
+                "Server selected cipher suite ${NiapTlsPolicy.describeCipherSuite(cipherSuite)}, " +
+                    "which is not in the NIAP allowlist"
+            )
+        }
+
         val negotiatedVer = supportedVer ?: legacyVer
         if (negotiatedVer >= TLS_1_3) {
-            return if (isHrr) Result.HelloRetryRequest else Result.PassThrough
+            return if (isHrr) Result.HelloRetryRequest(consumedBytes) else Result.PassThrough
         }
-        return if (hasEms) {
+        return if (!requireEms || hasEms) {
             Result.PassThrough
         } else {
             Result.Reject(
@@ -225,11 +273,20 @@ internal object ServerHelloValidator {
         ((b[off].toInt() and 0xFF) shl 8) or (b[off + 1].toInt() and 0xFF)
 }
 
-internal class VerifiableRawSocket(private val delegate: Socket) : Socket() {
+internal class VerifiableRawSocket(
+    private val delegate: Socket,
+    private val requireExtendedMasterSecret: Boolean = true,
+    private val allowedCipherCodePoints: Set<Int>? = null
+) : Socket() {
     @Volatile private var rejected = false
 
     private val verifiedIn: InputStream by lazy {
-        EmsVerifyingInputStream(delegate.getInputStream(), ::sendFatalAlertAndAbort)
+        EmsVerifyingInputStream(
+            delegateIn = delegate.getInputStream(),
+            onReject = ::sendFatalAlertAndAbort,
+            requireEms = requireExtendedMasterSecret,
+            allowedCipherSuites = allowedCipherCodePoints
+        )
     }
     private val guardedOut: OutputStream by lazy {
         object : FilterOutputStream(delegate.getOutputStream()) {
@@ -296,6 +353,8 @@ internal class VerifiableRawSocket(private val delegate: Socket) : Socket() {
 
 internal class EmsVerifyingInputStream(
     delegateIn: InputStream,
+    private val requireEms: Boolean = true,
+    private val allowedCipherSuites: Set<Int>? = null,
     private val onReject: () -> Unit
 ) : FilterInputStream(delegateIn) {
     private val pending = ByteArrayOutputStream()
@@ -328,17 +387,27 @@ internal class EmsVerifyingInputStream(
         while (true) {
             if (pending.size() > 0) {
                 val wire = pending.toByteArray()
-                when (val res = ServerHelloValidator.inspect(wire, allowCcs = seenHrr)) {
+                val res = ServerHelloValidator.inspect(
+                    wire = wire,
+                    allowCcs = seenHrr,
+                    requireEms = requireEms,
+                    allowedCipherSuites = allowedCipherSuites
+                )
+                when (res) {
                     ServerHelloValidator.Result.PassThrough -> {
                         verified = true
                         pending.reset()
                         replay = wire
                         return read(b, off, len)
                     }
-                    ServerHelloValidator.Result.HelloRetryRequest -> {
+                    is ServerHelloValidator.Result.HelloRetryRequest -> {
                         seenHrr = true
                         pending.reset()
-                        replay = wire
+                        val consumed = minOf(res.consumedBytes, wire.size)
+                        replay = wire.copyOfRange(0, consumed)
+                        if (consumed < wire.size) {
+                            pending.write(wire, consumed, wire.size - consumed)
+                        }
                         return read(b, off, len)
                     }
                     is ServerHelloValidator.Result.Reject -> failHandshake(res.reason)

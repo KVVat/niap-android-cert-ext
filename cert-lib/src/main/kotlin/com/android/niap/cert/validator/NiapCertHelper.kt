@@ -35,7 +35,7 @@ import okhttp3.TlsVersion
  */
 class NiapCertHelper private constructor(
     private val validator: NiapCertValidator = NiapCertValidator(),
-    private val allowedCipherSuites: List<String>? = null,
+    private val allowedCipherSuites: List<NiapTlsPolicy.CipherSuite> = NiapTlsPolicy.APPROVED_SUITES,
     private val trustAnchorPolicy: TrustAnchorOptions = TrustAnchorOptions.BOTH_CA,
     private val enforceTls12: Boolean = false,
     private val requireExtendedMasterSecret: Boolean = true
@@ -160,10 +160,10 @@ class NiapCertHelper private constructor(
                 enforceEku = enforceEku,
                 requiredEkus = requiredEkus
             )
-            val cipherSuites = if (allowedCiphers.isNotEmpty()) allowedCiphers else null
+            val resolvedSuites = NiapTlsPolicy.resolveAllowedCipherSuites(allowedCiphers)
             return NiapCertHelper(
                 validator,
-                cipherSuites,
+                resolvedSuites,
                 trustAnchorPolicy,
                 enforceTls12,
                 requireExtendedMasterSecret
@@ -244,16 +244,15 @@ class NiapCertHelper private constructor(
         sslContext.init(null, arrayOf(niapTrustManager), null)
         
         val baseFactory = sslContext.socketFactory
+        val suiteNames = NiapTlsPolicy.suiteNamesForPolicy(allowedCipherSuites, enforceTls12)
+        val protocols = NiapTlsPolicy.allowedProtocols(enforceTls12)
         
-        return if (allowedCipherSuites != null || requireExtendedMasterSecret) {
-            VerifiableSSLSocketFactory(
-                delegate = baseFactory,
-                allowedCipherSuites = allowedCipherSuites?.toTypedArray(),
-                requireExtendedMasterSecret = requireExtendedMasterSecret
-            )
-        } else {
-            baseFactory
-        }
+        return VerifiableSSLSocketFactory(
+            delegate = baseFactory,
+            allowedCipherSuites = suiteNames,
+            requireExtendedMasterSecret = requireExtendedMasterSecret,
+            enabledProtocols = protocols
+        )
     }
 
     /**
@@ -298,24 +297,26 @@ class NiapCertHelper private constructor(
             SSLContext.getInstance("TLS")
         }
         sslContext.init(null, arrayOf(niapTrustManager), null)
+
+        val suiteNames = NiapTlsPolicy.suiteNamesForPolicy(allowedCipherSuites, enforceTls12)
+        val protocols = NiapTlsPolicy.allowedProtocols(enforceTls12)
         
         val connectionSpecBuilder = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
-            .tlsVersions(TlsVersion.TLS_1_2, TlsVersion.TLS_1_3)
-            
-        if (allowedCipherSuites != null) {
-            connectionSpecBuilder.cipherSuites(*allowedCipherSuites.toTypedArray())
+        if (enforceTls12) {
+            connectionSpecBuilder.tlsVersions(TlsVersion.TLS_1_2)
+        } else {
+            connectionSpecBuilder.tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
         }
+        connectionSpecBuilder.cipherSuites(*suiteNames)
         
         val connectionSpec = connectionSpecBuilder.build()
 
-        val socketFactory = if (requireExtendedMasterSecret) {
-            VerifiableSSLSocketFactory(
-                delegate = sslContext.socketFactory,
-                requireExtendedMasterSecret = true
-            )
-        } else {
-            sslContext.socketFactory
-        }
+        val socketFactory = VerifiableSSLSocketFactory(
+            delegate = sslContext.socketFactory,
+            allowedCipherSuites = suiteNames,
+            requireExtendedMasterSecret = requireExtendedMasterSecret,
+            enabledProtocols = protocols
+        )
             
         return builder
             .sslSocketFactory(socketFactory, niapTrustManager)

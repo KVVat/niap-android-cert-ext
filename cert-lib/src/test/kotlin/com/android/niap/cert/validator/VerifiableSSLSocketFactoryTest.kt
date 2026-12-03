@@ -158,4 +158,230 @@ class VerifiableSSLSocketFactoryTest {
         val out = EmsVerifyingInputStream(drip) { fail("Unexpected rejection") }.readBytes()
         assertArrayEquals(fullWire, out)
     }
+
+    private val defaultAllowedCodePoints = NiapTlsPolicy.codePointsForNames(NiapTlsPolicy.DEFAULT_SUITE_NAMES)
+
+    private val hrrRandom = byteArrayOf(
+        0xCF.toByte(), 0x21, 0xAD.toByte(), 0x74, 0xE5.toByte(), 0x9A.toByte(), 0x61, 0x11,
+        0xBE.toByte(), 0x1D, 0x8C.toByte(), 0x02, 0x1E, 0x65, 0xB8.toByte(), 0x91.toByte(),
+        0xC2.toByte(), 0xA2.toByte(), 0x11, 0x16, 0x7A, 0xBB.toByte(), 0x8C.toByte(), 0x5E,
+        0x07, 0x9E.toByte(), 0x09, 0xE2.toByte(), 0xC8.toByte(), 0xA8.toByte(), 0x33, 0x9C.toByte()
+    )
+
+    @Test
+    fun tls13ChaCha20_isRejectedWithSuiteNameAndFatalAlert() {
+        val sh = buildServerHelloBody(
+            cipherSuite = 0x1303,
+            extensions = listOf(0x002B to byteArrayOf(0x03, 0x04))
+        )
+        val wire = wrapRecord(0x16, wrapHandshake(0x02, sh))
+
+        var rejectedCount = 0
+        val stream = EmsVerifyingInputStream(
+            delegateIn = ByteArrayInputStream(wire),
+            onReject = { rejectedCount++ },
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints
+        )
+
+        try {
+            stream.read(ByteArray(256))
+            fail("Expected SSLHandshakeException for TLS 1.3 ChaCha20 (0x1303)")
+        } catch (e: SSLHandshakeException) {
+            assertTrue(
+                "Unexpected message: ${e.message}",
+                e.message!!.contains("0x1303 (TLS_CHACHA20_POLY1305_SHA256)")
+            )
+            assertTrue(e.message!!.contains("NIAP allowlist"))
+        }
+        assertEquals(1, rejectedCount)
+    }
+
+    @Test
+    fun tls12ChaCha20_isRejectedEvenWithEms() {
+        val sh = buildServerHelloBody(
+            cipherSuite = 0xCCA9,
+            extensions = listOf(0x0017 to ByteArray(0))
+        )
+        val wire = wrapRecord(0x16, wrapHandshake(0x02, sh))
+
+        val res = ServerHelloValidator.inspect(
+            wire = wire,
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints
+        )
+        assertTrue(res is ServerHelloValidator.Result.Reject)
+        val reason = (res as ServerHelloValidator.Result.Reject).reason
+        assertTrue(
+            "Unexpected reason: $reason",
+            reason.contains("0xCCA9 (TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)")
+        )
+    }
+
+    @Test
+    fun tls13Aes128Gcm_andTls12Aes256Gcm_areAccepted() {
+        val tls13Wire = wrapRecord(
+            0x16,
+            wrapHandshake(
+                0x02,
+                buildServerHelloBody(
+                    cipherSuite = 0x1301,
+                    extensions = listOf(0x002B to byteArrayOf(0x03, 0x04))
+                )
+            )
+        )
+        assertEquals(
+            ServerHelloValidator.Result.PassThrough,
+            ServerHelloValidator.inspect(
+                wire = tls13Wire,
+                requireEms = true,
+                allowedCipherSuites = defaultAllowedCodePoints
+            )
+        )
+
+        val tls12Wire = wrapRecord(
+            0x16,
+            wrapHandshake(
+                0x02,
+                buildServerHelloBody(
+                    cipherSuite = 0xC02C,
+                    extensions = listOf(0x0017 to ByteArray(0))
+                )
+            )
+        )
+        assertEquals(
+            ServerHelloValidator.Result.PassThrough,
+            ServerHelloValidator.inspect(
+                wire = tls12Wire,
+                requireEms = true,
+                allowedCipherSuites = defaultAllowedCodePoints
+            )
+        )
+    }
+
+    @Test
+    fun hrrWithDisallowedCipherSuite_isRejectedImmediately() {
+        val hrr = buildServerHelloBody(
+            random = hrrRandom,
+            cipherSuite = 0x1303,
+            extensions = listOf(0x002B to byteArrayOf(0x03, 0x04))
+        )
+        val wire = wrapRecord(0x16, wrapHandshake(0x02, hrr))
+
+        val res = ServerHelloValidator.inspect(
+            wire = wire,
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints
+        )
+        assertTrue(res is ServerHelloValidator.Result.Reject)
+        assertTrue((res as ServerHelloValidator.Result.Reject).reason.contains("0x1303"))
+    }
+
+    @Test
+    fun hrrWithAllowedCipherSuite_followedByCcsAndAllowedServerHello_isAccepted() {
+        val hrrWire = wrapRecord(
+            0x16,
+            wrapHandshake(
+                0x02,
+                buildServerHelloBody(
+                    random = hrrRandom,
+                    cipherSuite = 0x1301,
+                    extensions = listOf(0x002B to byteArrayOf(0x03, 0x04))
+                )
+            )
+        )
+        val ccsWire = wrapRecord(0x14, byteArrayOf(0x01))
+        val shWire = wrapRecord(
+            0x16,
+            wrapHandshake(
+                0x02,
+                buildServerHelloBody(
+                    cipherSuite = 0x1301,
+                    extensions = listOf(0x002B to byteArrayOf(0x03, 0x04))
+                )
+            )
+        )
+        val fullWire = hrrWire + ccsWire + shWire
+
+        val readBack = EmsVerifyingInputStream(
+            delegateIn = ByteArrayInputStream(fullWire),
+            onReject = { fail("Unexpected rejection") },
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints
+        ).readBytes()
+
+        assertArrayEquals(fullWire, readBack)
+    }
+
+    @Test
+    fun hrrWithAllowedCipherSuite_followedByDisallowedServerHello_isRejected() {
+        val hrrWire = wrapRecord(
+            0x16,
+            wrapHandshake(
+                0x02,
+                buildServerHelloBody(
+                    random = hrrRandom,
+                    cipherSuite = 0x1301,
+                    extensions = listOf(0x002B to byteArrayOf(0x03, 0x04))
+                )
+            )
+        )
+        val ccsWire = wrapRecord(0x14, byteArrayOf(0x01))
+        val badShWire = wrapRecord(
+            0x16,
+            wrapHandshake(
+                0x02,
+                buildServerHelloBody(
+                    cipherSuite = 0x1303,
+                    extensions = listOf(0x002B to byteArrayOf(0x03, 0x04))
+                )
+            )
+        )
+        val fullWire = hrrWire + ccsWire + badShWire
+
+        var rejectedCount = 0
+        val stream = EmsVerifyingInputStream(
+            delegateIn = ByteArrayInputStream(fullWire),
+            onReject = { rejectedCount++ },
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints
+        )
+
+        try {
+            stream.readBytes()
+            fail("Expected SSLHandshakeException when post-HRR ServerHello selects 0x1303")
+        } catch (e: SSLHandshakeException) {
+            assertTrue(e.message!!.contains("0x1303"))
+        }
+        assertEquals(1, rejectedCount)
+    }
+
+    @Test
+    fun xmlCipherSuiteResolution_emptyReturnsBuiltinAndNarrowingWorks() {
+        assertEquals(NiapTlsPolicy.APPROVED_SUITES, NiapTlsPolicy.resolveAllowedCipherSuites(null))
+        assertEquals(NiapTlsPolicy.APPROVED_SUITES, NiapTlsPolicy.resolveAllowedCipherSuites(emptyList()))
+
+        val narrowed = NiapTlsPolicy.resolveAllowedCipherSuites(
+            listOf("TLS_AES_256_GCM_SHA384", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")
+        )
+        assertEquals(2, narrowed.size)
+        assertEquals(listOf(0x1302, 0xC02C), narrowed.map { it.codePoint })
+    }
+
+    @Test
+    fun xmlCipherSuiteResolution_rejectsNonApprovedOrUnknownSuites() {
+        try {
+            NiapTlsPolicy.resolveAllowedCipherSuites(listOf("TLS_CHACHA20_POLY1305_SHA256"))
+            fail("Expected IllegalArgumentException for non-approved suite")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("TLS_CHACHA20_POLY1305_SHA256"))
+        }
+
+        try {
+            NiapTlsPolicy.resolveAllowedCipherSuites(listOf("TLS_NON_EXISTENT_SUITE"))
+            fail("Expected IllegalArgumentException for unknown suite")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message!!.contains("TLS_NON_EXISTENT_SUITE"))
+        }
+    }
 }

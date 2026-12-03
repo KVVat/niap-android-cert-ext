@@ -27,7 +27,7 @@
         <tld>*.EDU</tld>
     </prohibited-tld-wildcards>
     
-    <!-- List of allowed cipher suites. If empty, platform defaults are used. -->
+    <!-- List of allowed cipher suites (may only narrow the built-in NIAP allowlist). If empty, the built-in NIAP list is used. -->
     <allowed-cipher-suites>
         <cipher>TLS_AES_128_GCM_SHA256</cipher>
         <cipher>TLS_AES_256_GCM_SHA384</cipher>
