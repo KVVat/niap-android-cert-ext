@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -70,26 +72,36 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }
 
+val testbedRoot = gradle.extra["testbedRoot"] as File
+val skipTestbedCopy = providers.gradleProperty("skipTestbedCopy")
+    .map { it.isEmpty() || it.equals("true", ignoreCase = true) }
+    .getOrElse(false)
+
 tasks.register<Copy>("copyApkToCore") {
     description = "Copies the generated APKs to the TestBed Core resources directory."
+    enabled = !skipTestbedCopy
+    onlyIf { !skipTestbedCopy }
+
     from(layout.buildDirectory.dir("outputs/apk"))
     include("**/*-debug.apk")
-    val coreResourcesDir = file("${rootProject.projectDir}/../testbed-core/composeApp/resources")
-    if (!coreResourcesDir.exists()) {
-        coreResourcesDir.mkdirs()
-    }
+    val coreResourcesDir = File(testbedRoot, "testbed-core/composeApp/resources")
     into(coreResourcesDir)
     eachFile {
         path = name
     }
     includeEmptyDirs = false
+    doFirst {
+        coreResourcesDir.mkdirs()
+    }
     doLast {
         println("✅ APKs copied to: ${coreResourcesDir.absolutePath}")
     }
 }
 
-tasks.configureEach {
-    if (name == "assemble" || name == "assembleDebug" || name.startsWith("assemble")) {
-        finalizedBy("copyApkToCore")
+if (!skipTestbedCopy) {
+    tasks.configureEach {
+        if (name == "assemble" || name == "assembleDebug" || name.startsWith("assemble")) {
+            finalizedBy("copyApkToCore")
+        }
     }
 }
