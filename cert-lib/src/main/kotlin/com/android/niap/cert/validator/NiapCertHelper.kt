@@ -105,6 +105,12 @@ class NiapCertHelper private constructor(
             }
         }
 
+        internal fun clearActiveCaches() {
+            synchronized(this) {
+                instance?.clearCache()
+            }
+        }
+
         internal fun createForTesting(
             validator: NiapCertValidator = NiapCertValidator(),
             allowedCipherSuites: List<NiapTlsPolicy.CipherSuite> = NiapTlsPolicy.APPROVED_SUITES,

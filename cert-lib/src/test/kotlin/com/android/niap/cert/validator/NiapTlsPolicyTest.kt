@@ -20,6 +20,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class NiapTlsPolicyTest {
@@ -71,5 +72,42 @@ class NiapTlsPolicyTest {
         NiapTlsPolicy.resetCapabilityStateForTesting()
         // Desktop JDK 9+ provides ExtendedSSLSession.getStatusResponses()
         assertTrue(NiapTlsPolicy.isPublicStapleApiAvailable)
+    }
+
+    @Test
+    fun forceTls12WireCapture_refusedWhenNotDebuggable() {
+        NiapTlsPolicy.overridePublicStapleApiAvailable = true
+        try {
+            NiapTlsPolicy.setForceTls12WireCaptureForTesting(isDebuggable = false, enabled = true)
+            fail("Expected IllegalStateException when app is not debuggable")
+        } catch (e: IllegalStateException) {
+            assertTrue(
+                "Expected FLAG_DEBUGGABLE message, got: ${e.message}",
+                e.message!!.contains("debuggable")
+            )
+        }
+        assertFalse(NiapTlsPolicy.isForceTls12WireCaptureEnabled)
+        assertTrue(NiapTlsPolicy.isPublicStapleApiAvailable)
+    }
+
+    @Test
+    fun forceTls12WireCapture_whenDebuggableForcesApi36PathAndRestoresOnDisable() {
+        NiapTlsPolicy.overridePublicStapleApiAvailable = true
+        assertTrue(NiapTlsPolicy.isPublicStapleApiAvailable)
+        assertArrayEquals(arrayOf("TLSv1.3", "TLSv1.2"), NiapTlsPolicy.allowedProtocols(enforceTls12 = false))
+
+        NiapTlsPolicy.setForceTls12WireCaptureForTesting(isDebuggable = true, enabled = true)
+        assertTrue(NiapTlsPolicy.isForceTls12WireCaptureEnabled)
+        assertFalse(NiapTlsPolicy.isPublicStapleApiAvailable)
+        assertTrue(NiapTlsPolicy.effectiveEnforceTls12(enforceTls12 = false))
+        assertArrayEquals(arrayOf("TLSv1.2"), NiapTlsPolicy.allowedProtocols(enforceTls12 = false))
+        val forcedSuites = NiapTlsPolicy.suiteNamesForPolicy(NiapTlsPolicy.APPROVED_SUITES, enforceTls12 = false)
+        assertTrue(forcedSuites.isNotEmpty())
+        assertTrue(forcedSuites.none { it.startsWith("TLS_AES_") })
+
+        NiapTlsPolicy.setForceTls12WireCaptureForTesting(isDebuggable = true, enabled = false)
+        assertFalse(NiapTlsPolicy.isForceTls12WireCaptureEnabled)
+        assertTrue(NiapTlsPolicy.isPublicStapleApiAvailable)
+        assertArrayEquals(arrayOf("TLSv1.3", "TLSv1.2"), NiapTlsPolicy.allowedProtocols(enforceTls12 = false))
     }
 }

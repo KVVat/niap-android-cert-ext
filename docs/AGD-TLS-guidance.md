@@ -226,6 +226,8 @@ The harness queries `adb shell getprop ro.build.version.sdk` on the connected de
 
 Override the profile explicitly with `EXPECTED=api36`, `EXPECTED=api37`, or `EXPECTED=/path/to/table.tsv` (`EXPECTED_FILE=` is also accepted). The harness records the detected device API level and expected profile used in `tools/tls-lab-repro/out/matrix_report.md`, along with full OpenSSL `-trace` logs and PID-scoped device `logcat` captures under `tools/tls-lab-repro/out/logs/`.
 
+**Test-Only Wire-Capture Override (`force_tls12_wire`):** For cross-version verification (exercising the API ≤ 36 TLS 1.2 wire-capture OCSP path on an API 37+ device), `cert-lib` provides `NiapTlsPolicy.setForceTls12WireCaptureForTesting(context, enabled)` (exposed via the `force_tls12_wire` intent extra in `validator-test-app`). This hook is strictly test-only: it is honoured only when `ApplicationInfo.FLAG_DEBUGGABLE` is set, throws `IllegalStateException` in non-debuggable/release builds, and is **not** part of the evaluated configuration.
+
 ### 7.3 Manual Single-Case & Direct `adb` Testing
 To exercise individual scenarios directly via `validator-test-app`:
 

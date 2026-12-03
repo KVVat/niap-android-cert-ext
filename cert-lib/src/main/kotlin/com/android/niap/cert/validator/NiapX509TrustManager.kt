@@ -123,6 +123,9 @@ class NiapX509TrustManager(
         sslSocket: SSLSocket?
     ) {
         val leafStaple = if (NiapTlsPolicy.isPublicStapleApiAvailable) {
+            runCatching {
+                Log.i(TAG, "OCSP staple source: public API (ExtendedSSLSession.getStatusResponses)")
+            }
             val responses = when (val result = readStatusResponses(session)) {
                 is StapleReadResult.Available -> result.responses
                 is StapleReadResult.Unavailable -> throw CertificateException(result.reason, result.cause)
@@ -132,6 +135,10 @@ class NiapX509TrustManager(
                     "Revocation status unavailable: server did not staple an OCSP response (OCSP stapling is required)"
                 )
         } else {
+            val forcedNote = if (NiapTlsPolicy.isForceTls12WireCaptureEnabled) " [forced test mode]" else ""
+            runCatching {
+                Log.i(TAG, "OCSP staple source: TLS 1.2 wire capture (CertificateStatus)$forcedNote")
+            }
             if (sslSocket == null) {
                 throw CertificateException(
                     "Revocation status unavailable: stapled OCSP responses are not accessible on this platform version " +
