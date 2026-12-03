@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -60,21 +62,31 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.7.0")
 }
 
+val testbedRoot = gradle.extra["testbedRoot"] as File
+val skipTestbedCopy = providers.gradleProperty("skipTestbedCopy")
+    .map { it.isEmpty() || it.equals("true", ignoreCase = true) }
+    .getOrElse(false)
+
 tasks.register<Copy>("copyApkToCore") {
     description = "Copies the generated APK to the TestBed Core resources directory."
+    enabled = !skipTestbedCopy
+    onlyIf { !skipTestbedCopy }
+
     from(layout.buildDirectory.dir("outputs/apk/debug"))
     include("*-debug.apk")
-    val coreResourcesDir = file("${rootProject.projectDir}/../testbed-core/composeApp/resources")
-    if (!coreResourcesDir.exists()) {
+    val coreResourcesDir = File(testbedRoot, "testbed-core/composeApp/resources")
+    into(coreResourcesDir)
+    rename { "cert-testapp-system-debug.apk" }
+    doFirst {
         coreResourcesDir.mkdirs()
     }
-    into(coreResourcesDir)
-    rename { "cert-test-app-debug.apk" }
     doLast {
         println("✅ APK copied to: ${coreResourcesDir.absolutePath}")
     }
 }
 
-tasks.named("assemble") {
-    finalizedBy("copyApkToCore")
+if (!skipTestbedCopy) {
+    tasks.named("assemble") {
+        finalizedBy("copyApkToCore")
+    }
 }
