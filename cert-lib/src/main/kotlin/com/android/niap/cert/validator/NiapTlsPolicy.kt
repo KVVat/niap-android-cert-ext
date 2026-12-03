@@ -16,6 +16,8 @@
 
 package com.android.niap.cert.validator
 
+import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.util.Log
 import java.util.Locale
@@ -38,6 +40,9 @@ object NiapTlsPolicy {
 
     @Volatile
     internal var overridePublicStapleApiAvailable: Boolean? = null
+
+    @Volatile
+    private var forceTls12WireCapture: Boolean = false
 
     private val tls12FallbackWarningLogged = AtomicBoolean(false)
 
@@ -67,16 +72,65 @@ object NiapTlsPolicy {
 
     /**
      * Whether the platform exposes the public [ExtendedSSLSession.getStatusResponses] API
-     * (Android API 37+ / JDK 9+). Computed once per process; injectable for unit tests.
+     * (Android API 37+ / JDK 9+) and the test-only wire-capture override is not active.
+     * Computed once per process; injectable for unit tests.
      */
     val isPublicStapleApiAvailable: Boolean
-        get() = overridePublicStapleApiAvailable ?: detectedPublicStapleApi
+        get() = if (forceTls12WireCapture) {
+            false
+        } else {
+            overridePublicStapleApiAvailable ?: detectedPublicStapleApi
+        }
+
+    /**
+     * True when [setForceTls12WireCaptureForTesting] has been enabled in a debuggable build.
+     */
+    val isForceTls12WireCaptureEnabled: Boolean
+        get() = forceTls12WireCapture
+
+    /**
+     * TEST-ONLY switch that forces the API <= 36 code path (TLS 1.2 only + plaintext
+     * wire-captured `CertificateStatus` OCSP staple) even on platforms where the public
+     * [ExtendedSSLSession.getStatusResponses] API exists (API 37+).
+     *
+     * Honoured ONLY when the calling application is debuggable (`ApplicationInfo.FLAG_DEBUGGABLE`);
+     * throws [IllegalStateException] in non-debuggable builds. Invalidates cached
+     * [NiapCertHelper] SSLContexts whenever the state changes.
+     */
+    fun setForceTls12WireCaptureForTesting(context: Context, enabled: Boolean) {
+        val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        setForceTls12WireCaptureForTesting(isDebuggable, enabled)
+    }
+
+    internal fun setForceTls12WireCaptureForTesting(isDebuggable: Boolean, enabled: Boolean) {
+        if (!isDebuggable) {
+            throw IllegalStateException(
+                "NiapTlsPolicy.setForceTls12WireCaptureForTesting() is only permitted in debuggable builds " +
+                    "(ApplicationInfo.FLAG_DEBUGGABLE is not set)"
+            )
+        }
+        val previous = forceTls12WireCapture
+        forceTls12WireCapture = enabled
+        if (enabled) {
+            runCatching {
+                Log.w(
+                    TAG,
+                    "TEST MODE WARNING: forcing TLS 1.2 wire-capture OCSP path " +
+                        "(simulating API <= 36; debuggable test-only hook, not part of evaluated configuration)"
+                )
+            }
+        }
+        if (previous != enabled) {
+            NiapCertHelper.clearActiveCaches()
+        }
+    }
 
     /**
      * Resets test-only overrides and one-time warning state.
      */
     internal fun resetCapabilityStateForTesting() {
         overridePublicStapleApiAvailable = null
+        forceTls12WireCapture = false
         tls12FallbackWarningLogged.set(false)
     }
 

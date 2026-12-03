@@ -466,4 +466,21 @@ class OcspStapleValidatorTest {
             )
         }
     }
+
+    @Test
+    fun forcedTls12WireCapture_overridesPublicApiAndUsesWireCapture() {
+        // On JVM, public ExtendedSSLSession.getStatusResponses() is available, but enabling the
+        // test hook must ignore the session's getStatusResponses() and read from WireOcspRegistry.
+        NiapTlsPolicy.setForceTls12WireCaptureForTesting(isDebuggable = true, enabled = true)
+        val tm = NiapX509TrustManager(fakeTrustManager(), NiapCertValidator())
+
+        // Session has empty statusResponses, while WireOcspRegistry has a valid good staple -> MUST PASS!
+        val sessionWithNoApiStaple = fakeExtendedSession(emptyList()).let {
+            fakeTls12Session()
+        }
+        val socket = fakeSslSocket(sessionWithNoApiStaple)
+        WireOcspRegistry.register(socket, WireOcspCapture().apply { ocspResponse = loadResource("good.der") })
+
+        tm.checkServerTrusted(arrayOf(leafCert, caCert), "ECDHE_ECDSA", socket)
+    }
 }
