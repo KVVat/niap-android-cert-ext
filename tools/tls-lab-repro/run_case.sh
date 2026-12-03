@@ -62,6 +62,7 @@ fi
 mkdir -p "$LOG_DIR"
 SLOG="$LOG_DIR/$NAME.$TYPE.server.txt"
 CLOG="$LOG_DIR/$NAME.$TYPE.client.txt"
+HLOG="$LOG_DIR/$NAME.$TYPE.hiddenapi.txt"
 
 ADB_CMD=("$ADB")
 if [ -n "$SERIAL" ]; then
@@ -146,6 +147,18 @@ fi
 
 cleanup
 
+grep -i 'hiddenapi' "$CLOG" >"$HLOG" 2>/dev/null || true
+HIDDEN_DENIED="$(grep -i -c 'denied' "$HLOG" 2>/dev/null || true)"
+HIDDEN_WARN="$(grep -i -c 'Accessing hidden' "$HLOG" 2>/dev/null || true)"
+HIDDEN_NIAP="$(grep -i 'Accessing hidden' "$HLOG" 2>/dev/null | grep -i -c -E 'com[/.](android|example)[/.]niap' || true)"
+if [ "$HIDDEN_DENIED" -gt 0 ]; then
+  HIDDEN_SUMMARY="DENIED(denied=$HIDDEN_DENIED,warn=$HIDDEN_WARN,niap=$HIDDEN_NIAP)"
+elif [ "$HIDDEN_WARN" -gt 0 ]; then
+  HIDDEN_SUMMARY="warn(total=$HIDDEN_WARN,niap=$HIDDEN_NIAP)"
+else
+  HIDDEN_SUMMARY="ok"
+fi
+
 CODE="$(grep -o -E "(OkHttp )?Response Code: [0-9]+" "$CLOG" | head -1 | awk '{print $NF}' || true)"
 if [ -n "$CODE" ]; then
   APP_RESULT="$CODE"
@@ -159,6 +172,11 @@ else
   if [ -z "$DETAIL" ]; then
     DETAIL="Connection failed"
   fi
+fi
+
+if [ "$HIDDEN_DENIED" -gt 0 ]; then
+  APP_RESULT="HIDDENAPI_DENIED"
+  DETAIL="hiddenapi denied ($HIDDEN_DENIED); $DETAIL"
 fi
 
 TRACE_SUMMARY="$(python3 - "$SLOG" <<'PYEOF'
@@ -197,5 +215,5 @@ PYEOF
 )"
 
 IFS=$'\t' read -r PROTO CIPHER STAPLE <<< "$TRACE_SUMMARY"
-printf 'case=%s\ttype=%s\tresult=%s\tprotocol=%s\tcipher=%s\tstaple=%s\tdetail=%s\n' \
-  "$NAME" "$TYPE" "$APP_RESULT" "$PROTO" "$CIPHER" "$STAPLE" "$DETAIL"
+printf 'case=%s\ttype=%s\tresult=%s\tprotocol=%s\tcipher=%s\tstaple=%s\thiddenapi=%s\tdetail=%s\n' \
+  "$NAME" "$TYPE" "$APP_RESULT" "$PROTO" "$CIPHER" "$STAPLE" "$HIDDEN_SUMMARY" "$DETAIL"

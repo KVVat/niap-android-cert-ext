@@ -104,11 +104,13 @@ while IFS=$'\t' read -r CASE ARGS_TMPL EXPECTED NOTES <&3; do
     ACTUAL="$(extract_field "$SUMMARY" result)"
     PROTO="$(extract_field "$SUMMARY" protocol)"
     CIPHER="$(extract_field "$SUMMARY" cipher)"
+    HIDDENAPI="$(extract_field "$SUMMARY" hiddenapi)"
     DETAIL="$(extract_field "$SUMMARY" detail)"
 
     ACTUAL="${ACTUAL:-ERROR}"
     PROTO="${PROTO:-none}"
     CIPHER="${CIPHER:-none}"
+    HIDDENAPI="${HIDDENAPI:-n/a}"
     DETAIL="${DETAIL:-no summary line}"
 
     if [ "$ACTUAL" = "$EXPECTED" ]; then
@@ -119,10 +121,10 @@ while IFS=$'\t' read -r CASE ARGS_TMPL EXPECTED NOTES <&3; do
       MISMATCHED=$((MISMATCHED + 1))
     fi
 
-    printf '[%s] %s (%s): expected=%s actual=%s proto=%s cipher=%s %s\n' \
-      "$MATCH" "$CASE" "$TYPE" "$EXPECTED" "$ACTUAL" "$PROTO" "$CIPHER" "$STAPLE_OR_RESUMED"
+    printf '[%s] %s (%s): expected=%s actual=%s proto=%s cipher=%s %s hiddenapi=%s\n' \
+      "$MATCH" "$CASE" "$TYPE" "$EXPECTED" "$ACTUAL" "$PROTO" "$CIPHER" "$STAPLE_OR_RESUMED" "$HIDDENAPI"
 
-    printf '| `%s` | `%s` | `%s` | `%s` | **%s** | `%s` | `%s` | `%s` | %s | %s |\n' \
+    printf '| `%s` | `%s` | `%s` | `%s` | **%s** | `%s` | `%s` | `%s` | `%s` | %s | %s |\n' \
       "$(escape_md "$CASE")" \
       "$(escape_md "$TYPE")" \
       "$(escape_md "$EXPECTED")" \
@@ -131,6 +133,7 @@ while IFS=$'\t' read -r CASE ARGS_TMPL EXPECTED NOTES <&3; do
       "$(escape_md "$PROTO")" \
       "$(escape_md "$CIPHER")" \
       "$(escape_md "$STAPLE_OR_RESUMED")" \
+      "$(escape_md "$HIDDENAPI")" \
       "$(escape_md "$DETAIL")" \
       "$(escape_md "$NOTES")" >> "$TMP_ROWS"
   done
@@ -146,8 +149,8 @@ done 3< "$EXPECTED_FILE"
   echo "- **Target Package**: \`${PKG:-com.example.niap.cert.ext.testapp}\`"
   echo "- **Summary**: **$PASSED / $TOTAL matched** ($MISMATCHED mismatched)"
   echo ""
-  echo "| Case | Type | Expected | Actual | Match | Protocol | Cipher | Staple / Resumed | Detail | Notes |"
-  echo "|---|---|---|---|---|---|---|---|---|---|"
+  echo "| Case | Type | Expected | Actual | Match | Protocol | Cipher | Staple / Resumed | HiddenAPI | Detail | Notes |"
+  echo "|---|---|---|---|---|---|---|---|---|---|---|"
   cat "$TMP_ROWS"
 } > "$REPORT_FILE"
 

@@ -75,6 +75,7 @@ fi
 mkdir -p "$LOG_DIR"
 SLOG="$LOG_DIR/$NAME.$TYPE.server.txt"
 CLOG="$LOG_DIR/$NAME.$TYPE.client.txt"
+HLOG="$LOG_DIR/$NAME.$TYPE.hiddenapi.txt"
 : > "$CLOG"
 
 ADB_CMD=("$ADB")
@@ -149,7 +150,7 @@ for RUN in $(seq 1 "$LAUNCHES"); do
       LOG_SNAP="$(run_to 10 "${ADB_CMD[@]}" shell "logcat -d -b main -b crash --pid=$APP_PID -v brief" 2>/dev/null || true)"
       RESP_CNT="$(printf '%s\n' "$LOG_SNAP" | grep -c -E "(OkHttp )?Response Code: [0-9]+" || true)"
       FAIL_CNT="$(printf '%s\n' "$LOG_SNAP" | grep -c -E "Connection failed" || true)"
-      if [ "$((RESP_CNT + FAIL_CNT))" -ge "$EXPECTED_RESPONSES_PER_LAUNCH" ]; then
+      if [ "$((RESP_CNT + FAIL_CNT))" -ge "$EXPECTED_RESPONSES_PER_LAUNCH" ] || [ "$FAIL_CNT" -ge 1 ]; then
         RUN_FOUND=1
         break
       fi
@@ -176,12 +177,24 @@ done
 
 cleanup
 
-python3 - "$SLOG" "$CLOG" "$NAME" "$TYPE" "$MODE" "$ALL_FOUND" <<'PYEOF'
+grep -i 'hiddenapi' "$CLOG" >"$HLOG" 2>/dev/null || true
+
+python3 - "$SLOG" "$CLOG" "$HLOG" "$NAME" "$TYPE" "$MODE" "$ALL_FOUND" <<'PYEOF'
 import re, sys
 
-slog_path, clog_path, name, rtype, mode, all_found = sys.argv[1:7]
+slog_path, clog_path, hlog_path, name, rtype, mode, all_found = sys.argv[1:8]
 stext = open(slog_path, 'r', errors='replace').read()
 ctext = open(clog_path, 'r', errors='replace').read()
+hlines = [l for l in open(hlog_path, 'r', errors='replace').read().splitlines() if l.strip()]
+hidden_denied = sum(1 for l in hlines if 'denied' in l.lower())
+hidden_warn = sum(1 for l in hlines if 'accessing hidden' in l.lower())
+hidden_niap = sum(1 for l in hlines if 'accessing hidden' in l.lower() and re.search(r'com[/.](android|example)[/.]niap', l, re.I))
+if hidden_denied > 0:
+    hidden_summary = f"DENIED(denied={hidden_denied},warn={hidden_warn},niap={hidden_niap})"
+elif hidden_warn > 0:
+    hidden_summary = f"warn(total={hidden_warn},niap={hidden_niap})"
+else:
+    hidden_summary = "ok"
 
 # Split trace into per-connection segments starting at each ClientHello.
 positions = [m.start() for m in re.finditer(r'ClientHello, Length=\d+', stext)]
@@ -278,9 +291,13 @@ else:
     result = "FAIL"
 
 detail = f"codes={','.join(codes) if codes else 'none'} fails={fails}"
+if hidden_denied > 0:
+    result = "HIDDENAPI_DENIED"
+    detail = f"hiddenapi denied ({hidden_denied}); {detail}"
 print(
     f"case={name}\ttype={rtype}\tmode={mode}\tresult={result}\t"
     f"protocol={first_proto}\tcipher={first_cipher}\tconnections={len(segments)}\t"
-    f"new_session_tickets={nst_total}\tresumed={'yes' if any_reused else 'no'}\tdetail={detail}"
+    f"new_session_tickets={nst_total}\tresumed={'yes' if any_reused else 'no'}\t"
+    f"hiddenapi={hidden_summary}\tdetail={detail}"
 )
 PYEOF
