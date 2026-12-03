@@ -3,6 +3,7 @@
 A comprehensive Android security framework and service designed to enforce strict **NIAP (National Information Assurance Partnership)** Common Criteria requirements for TLS transport security, X.509 certificate validation, and secure certificate lifecycle management.
 
 For formal evaluated-configuration guidance (AGD), see [docs/AGD-TLS-guidance.md](docs/AGD-TLS-guidance.md).
+For step-by-step manual verification on a device (test servers, trust anchor / client certificate import, expected result per case), see [docs/MANUAL-VERIFICATION.md](docs/MANUAL-VERIFICATION.md).
 
 ---
 
@@ -36,7 +37,8 @@ niap-android-cert-ext/
 │   ├── tls-lab-repro/    # Host-side OpenSSL + adb TLS/OCSP/mTLS/resumption test harness
 │   └── package-submission.sh # Reproducible NIAP submission packaging script
 └── docs/
-    └── AGD-TLS-guidance.md   # Administrator / Developer Guidance (AGD) for evaluated TLS use
+    ├── AGD-TLS-guidance.md   # Administrator / Developer Guidance (AGD) for evaluated TLS use
+    └── MANUAL-VERIFICATION.md # Step-by-step manual verification guide for the evaluation lab
 ```
 
 ### 1. Core Validation & TLS Enforcement (`cert-lib`)
@@ -317,7 +319,9 @@ Launching `validator-test-app` from the device launcher (without the `openurl` i
 * **Header**: displays the build identifier, device Android SDK level, and `cert-lib`'s runtime stapled-OCSP capability (TLS 1.2 + TLS 1.3 when the public `ExtendedSSLSession.getStatusResponses()` API is available, or TLS 1.2 only with wire capture on API ≤ 36).
 * **Target selection**: choose from presets — local reproduction server (`https://localhost:9443/`, requires `adb reverse tcp:9443 tcp:9443`), local EST server (`https://localhost:8443/.well-known/est/cacerts`), local mTLS endpoint (`https://localhost:8081/protected/`), and public examples (`csrc.nist.gov`, `www.whitehouse.gov`, `www.google.com`, `www.wikipedia.org`, `example.com`) — or enter any custom HTTPS URL. Public examples are only expected to succeed if the server satisfies the NIAP TLS/X.509 profile and staples a compliant OCSP response.
 * **Client options & credentials**: switch between `HttpsURLConnection` and `OkHttp`, set a repeat count (e.g., `2` for session resumption), optionally import a custom CA (PEM/DER) or client PKCS#12 keystore (with password) via the system document picker into app-private storage, and (in debuggable builds only) toggle the test-only TLS 1.2 wire-capture hook.
-* **Results**: displays per-request HTTP status code (or exact TLS/X.509/OCSP error message), negotiated protocol, cipher suite, session ID, and `resumed` flag.
+* **Results**: displays per-request HTTP status code (or exact TLS/X.509/OCSP error message), negotiated protocol, cipher suite, session ID, and `resumed` flag. The `resumed` flag is derived from the handshake on the wire: TLS 1.3 resumption is reported when the server accepts the pre-shared key (`pre_shared_key` in the ServerHello; TLS 1.3 sessions have no session ID), TLS 1.2 resumption when the server echoes the client's session ID.
+
+The complete manual procedure — starting the bundled scenario servers (`tools/tls-lab-repro/manual_servers.sh`), preparing and importing the trust anchor and client PKCS#12, the expected result for every case on Android 17 and Android 16, and the equivalent one-line Intent commands — is in [docs/MANUAL-VERIFICATION.md](docs/MANUAL-VERIFICATION.md).
 
 ### Supported Intent Extras (`com.example.niap.cert.ext.testapp/.MainActivity`)
 

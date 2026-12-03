@@ -8,7 +8,7 @@
 
 ## 1. Summary
 
-This resubmission resolves all five TLS and X.509 findings reported by the evaluation laboratory against the `2026-11-19` package (`validator-test-app` v1.0 / `cert-lib`):
+This resubmission resolves all five TLS and X.509 findings reported by the evaluation laboratory against the `2026-11-19` package (`validator-test-app` v1.0 / `cert-lib`). The numbers below are our own numbering, in the order the laboratory reported the issues (see §2):
 
 1. Unapproved TLS 1.3 cipher suite (`TLS_CHACHA20_POLY1305_SHA256`) can no longer be negotiated.
 2. Stapled OCSP responses are now unconditionally parsed and verified for revocation status, responder authorization, signature validity, and `FIA_X509_EXT.1.1` cryptographic constraints (SHA-384/SHA-512; EC P-384/P-521 or RSA ≥ 3072).
@@ -21,6 +21,8 @@ All app-level code uses **public Android SDK APIs only** (zero non-SDK / hidden 
 ---
 
 ## 2. Lab Findings, Fixes, and Verification Evidence
+
+The finding numbers 1–5 are our own numbering, not identifiers assigned by the laboratory. They follow the order in which the evaluation laboratory reported the issues against the `2026-11-19` submission. [MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md) uses the same numbers and maps each finding to its manual checks.
 
 | Lab Finding (`2026-11-19`) | Root Cause & Fix | Verification Evidence (`http` & `okhttp3`) |
 |---|---|---|
@@ -63,6 +65,9 @@ Stock-policy Android 16 (API 36) devices do not expose `javax.net.ssl.ExtendedSS
 * **`validator-test-app` testability & build identity**:
   * Added `client_p12_b64`, `client_p12_pass`, `repeat`, and debuggable-only `force_tls12_wire` intent extras.
   * Added `versionName = "1.1.0"` (`versionCode = 2`), `BuildConfig.BUILD_TIME`, and `BuildConfig.GIT_SHA`, logged (`I/TestApp : Build: ...`) and displayed on launch.
+  * Added an interactive UI when launched without `openurl` (target presets, `HttpsURLConnection` / `OkHttp`, repeat count, trust anchor and client PKCS#12 import through the system document picker, per-request protocol / cipher suite / session ID / `resumed` output).
+  * The `resumed` flag is derived from the handshake on the wire (test app only; `cert-lib` is unchanged): TLS 1.3 resumption is reported when the server accepts the pre-shared key (`pre_shared_key` in the ServerHello), TLS 1.2 resumption when the server echoes the client's session ID. Earlier builds compared `SSLSession.getId()` values, which are empty for TLS 1.3 sessions (RFC 8446), so TLS 1.3 PSK resumption on Android 17 was displayed as `resumed=false` although it took place.
+* **Manual verification tooling**: `tools/tls-lab-repro/manual_servers.sh` keeps one OpenSSL server per scenario running on ports 9443–9455 (with `adb reverse` and the test CA / client PKCS#12 copied to the device) for manual testing from the app UI; [docs/MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md) gives the step-by-step evaluator procedure and the expected result per case.
 * **Documentation**: Updated `README.md`, added evaluated-configuration guidance in `docs/AGD-TLS-guidance.md`, and added the reusable host harness in `tools/tls-lab-repro/`.
 
 ---
@@ -120,3 +125,7 @@ EXTRA_EXTRAS="-e force_tls12_wire true" EXPECTED=api36 ./tools/tls-lab-repro/run
 ```
 
 See [tools/tls-lab-repro/README.md](../tools/tls-lab-repro/README.md) and [docs/AGD-TLS-guidance.md](AGD-TLS-guidance.md) for single-case (`run_case.sh`), resumption (`run_resumption.sh`), and direct `adb shell am start` examples.
+
+### 7.3 Manual Verification (App UI or One Intent per Case)
+
+[docs/MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md) describes how to start the bundled scenario servers (`./tools/tls-lab-repro/manual_servers.sh start`), how to prepare, transfer and import the trust anchor and the client PKCS#12, the expected result of each of the 18 checks on Android 17 (with the Android 16 differences), and the equivalent one-line `adb shell am start` command for each check.
