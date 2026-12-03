@@ -19,19 +19,31 @@ package com.android.niap.cert.validator
 import android.content.Context
 import android.util.Log
 import org.xmlpull.v1.XmlPullParser
+import java.io.InputStream
+import java.net.URL
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLSession
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSession
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509KeyManager
 import javax.net.ssl.X509TrustManager
-import java.security.KeyStore
-import okhttp3.OkHttpClient
 import okhttp3.ConnectionSpec
+import okhttp3.OkHttpClient
 import okhttp3.TlsVersion
 
 /**
  * Helper class to create secure network objects using NiapCertValidator.
+ *
+ * Caches one [SSLContext] and wrapped [SSLSocketFactory] per unique configuration
+ * (trust-anchor policy, anchor certificate encodings, key-manager identity, and EMS setting)
+ * so repeated [openConnection] and [configureOkHttp] calls share the TLS client session cache
+ * (enabling TLS session resumption) and connection pools.
  */
 class NiapCertHelper private constructor(
     private val validator: NiapCertValidator = NiapCertValidator(),
@@ -45,6 +57,32 @@ class NiapCertHelper private constructor(
         BOTH_CA,
         SYSTEM_CA_ONLY
     }
+
+    internal data class TlsStack(
+        val sslContext: SSLContext,
+        val trustManager: NiapX509TrustManager,
+        val socketFactory: SSLSocketFactory
+    )
+
+    private class IdentityKey(val ref: Any?) {
+        override fun equals(other: Any?): Boolean = other is IdentityKey && ref === other.ref
+        override fun hashCode(): Int = System.identityHashCode(ref)
+    }
+
+    private data class StackCacheKey(
+        val options: TrustAnchorOptions,
+        val anchorDigestHex: String,
+        val keyManagerIdentity: IdentityKey,
+        val requireEms: Boolean
+    )
+
+    private val stackCache = ConcurrentHashMap<StackCacheKey, TlsStack>()
+
+    internal fun clearCache() {
+        stackCache.clear()
+    }
+
+    internal fun cacheSizeForTesting(): Int = stackCache.size
     
     /**
      * Validates that the URL uses HTTPS.
@@ -58,11 +96,28 @@ class NiapCertHelper private constructor(
         private var instance: NiapCertHelper? = null
 
         /**
-         * Resets the singleton instance. Used for testing.
+         * Resets the singleton instance and clears cached SSLContexts / socket factories.
          */
         fun resetInstance() {
-            instance = null
+            synchronized(this) {
+                instance?.clearCache()
+                instance = null
+            }
         }
+
+        internal fun createForTesting(
+            validator: NiapCertValidator = NiapCertValidator(),
+            allowedCipherSuites: List<NiapTlsPolicy.CipherSuite> = NiapTlsPolicy.APPROVED_SUITES,
+            trustAnchorPolicy: TrustAnchorOptions = TrustAnchorOptions.BOTH_CA,
+            enforceTls12: Boolean = false,
+            requireExtendedMasterSecret: Boolean = true
+        ): NiapCertHelper = NiapCertHelper(
+            validator = validator,
+            allowedCipherSuites = allowedCipherSuites,
+            trustAnchorPolicy = trustAnchorPolicy,
+            enforceTls12 = enforceTls12,
+            requireExtendedMasterSecret = requireExtendedMasterSecret
+        )
 
         /**
          * Gets the singleton instance of NiapCertHelper, initializing it from XML config if necessary.
@@ -171,15 +226,35 @@ class NiapCertHelper private constructor(
         }
     }
 
-    /**
-     * Creates a SSLSocketFactory that enforces TLS 1.2 and applies NIAP certificate validation.
-     */
+    private fun parseTrustAnchors(
+        trustAnchors: Map<String, InputStream>?
+    ): List<Pair<String, X509Certificate>> {
+        if (trustAnchors.isNullOrEmpty()) return emptyList()
+        val cf = CertificateFactory.getInstance("X.509")
+        return trustAnchors.map { (alias, stream) ->
+            alias to (cf.generateCertificate(stream) as X509Certificate)
+        }
+    }
+
+    private fun computeAnchorsDigest(anchors: List<Pair<String, X509Certificate>>): String {
+        if (anchors.isEmpty()) return ""
+        val perCert = anchors.map { (_, cert) -> sha256Hex(cert.encoded) }.sorted()
+        val md = MessageDigest.getInstance("SHA-256")
+        perCert.forEach { md.update(it.toByteArray(Charsets.UTF_8)) }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
     private fun createTrustManager(
         options: TrustAnchorOptions,
-        trustAnchors: Map<String, java.io.InputStream>? = null
+        parsedAnchors: List<Pair<String, X509Certificate>>
     ): X509TrustManager {
         val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-        
+
         return when (options) {
             TrustAnchorOptions.SYSTEM_CA_ONLY -> {
                 tmf.init(null as KeyStore?)
@@ -188,12 +263,8 @@ class NiapCertHelper private constructor(
             TrustAnchorOptions.USER_CA_ONLY -> {
                 val store = KeyStore.getInstance(KeyStore.getDefaultType())
                 store.load(null, null)
-                if (trustAnchors != null) {
-                    val cf = java.security.cert.CertificateFactory.getInstance("X.509")
-                    for ((alias, stream) in trustAnchors) {
-                        val cert = cf.generateCertificate(stream)
-                        store.setCertificateEntry(alias, cert)
-                    }
+                for ((alias, cert) in parsedAnchors) {
+                    store.setCertificateEntry(alias, cert)
                 }
                 tmf.init(store)
                 tmf.trustManagers.first { it is X509TrustManager } as X509TrustManager
@@ -201,71 +272,111 @@ class NiapCertHelper private constructor(
             TrustAnchorOptions.BOTH_CA -> {
                 tmf.init(null as KeyStore?)
                 val systemTm = tmf.trustManagers.first { it is X509TrustManager } as X509TrustManager
-                
+                if (parsedAnchors.isEmpty()) {
+                    return systemTm
+                }
                 val store = KeyStore.getInstance(KeyStore.getDefaultType())
                 store.load(null, null)
-                if (trustAnchors != null) {
-                    val cf = java.security.cert.CertificateFactory.getInstance("X.509")
-                    for ((alias, stream) in trustAnchors) {
-                        val cert = cf.generateCertificate(stream)
-                        store.setCertificateEntry(alias, cert)
-                    }
+                for ((alias, cert) in parsedAnchors) {
+                    store.setCertificateEntry(alias, cert)
                 }
                 val userTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
                 userTmf.init(store)
                 val userTm = userTmf.trustManagers.first { it is X509TrustManager } as X509TrustManager
-                
+
                 CombinedTrustManager(systemTm, userTm)
             }
         }
     }
 
-    fun createSSLSocketFactory(): SSLSocketFactory {
-        val trustManager = createTrustManager(trustAnchorPolicy)
-        return createSSLSocketFactory(trustManager)
+    internal fun getOrCreateTlsStack(
+        options: TrustAnchorOptions = trustAnchorPolicy,
+        trustAnchors: Map<String, InputStream>? = null,
+        keyManager: X509KeyManager? = null,
+        requireEmsOverride: Boolean? = null
+    ): TlsStack {
+        val parsedAnchors = parseTrustAnchors(trustAnchors)
+        val effectiveOptions = if (options == TrustAnchorOptions.BOTH_CA && parsedAnchors.isEmpty()) {
+            TrustAnchorOptions.SYSTEM_CA_ONLY
+        } else {
+            options
+        }
+        val effectiveRequireEms = requireEmsOverride ?: requireExtendedMasterSecret
+        val key = StackCacheKey(
+            options = effectiveOptions,
+            anchorDigestHex = computeAnchorsDigest(parsedAnchors),
+            keyManagerIdentity = IdentityKey(keyManager),
+            requireEms = effectiveRequireEms
+        )
+        return stackCache.computeIfAbsent(key) {
+            val baseTm = createTrustManager(effectiveOptions, parsedAnchors)
+            val niapTrustManager = NiapX509TrustManager(baseTm, validator)
+            val sslContext = if (enforceTls12) {
+                SSLContext.getInstance("TLSv1.2")
+            } else {
+                SSLContext.getInstance("TLS")
+            }
+            val kms = keyManager?.let { arrayOf<javax.net.ssl.KeyManager>(it) }
+            sslContext.init(kms, arrayOf(niapTrustManager), null)
+
+            val suiteNames = NiapTlsPolicy.suiteNamesForPolicy(allowedCipherSuites, enforceTls12)
+            val protocols = NiapTlsPolicy.allowedProtocols(enforceTls12)
+            val wrappedFactory = VerifiableSSLSocketFactory(
+                delegate = sslContext.socketFactory,
+                allowedCipherSuites = suiteNames,
+                requireExtendedMasterSecret = effectiveRequireEms,
+                enabledProtocols = protocols
+            )
+            TlsStack(sslContext, niapTrustManager, wrappedFactory)
+        }
     }
+
+    fun createSSLSocketFactory(): SSLSocketFactory =
+        getOrCreateTlsStack(trustAnchorPolicy, null, null).socketFactory
+
+    fun createSSLSocketFactory(keyManager: X509KeyManager?): SSLSocketFactory =
+        getOrCreateTlsStack(trustAnchorPolicy, null, keyManager).socketFactory
 
     fun createSSLSocketFactory(
-        trustAnchors: Map<String, java.io.InputStream>,
+        trustAnchors: Map<String, InputStream>,
         options: TrustAnchorOptions = trustAnchorPolicy
-    ): SSLSocketFactory {
-        val trustManager = createTrustManager(options, trustAnchors)
-        return createSSLSocketFactory(trustManager)
-    }
+    ): SSLSocketFactory =
+        getOrCreateTlsStack(options, trustAnchors, null).socketFactory
 
-    private fun createSSLSocketFactory(trustManager: X509TrustManager): SSLSocketFactory {
-        val niapTrustManager = NiapX509TrustManager(trustManager, validator)
-        
-        val sslContext = if (enforceTls12) {
-            SSLContext.getInstance("TLSv1.2")
-        } else {
-            SSLContext.getInstance("TLS")
-        }
-        sslContext.init(null, arrayOf(niapTrustManager), null)
-        
-        val baseFactory = sslContext.socketFactory
-        val suiteNames = NiapTlsPolicy.suiteNamesForPolicy(allowedCipherSuites, enforceTls12)
-        val protocols = NiapTlsPolicy.allowedProtocols(enforceTls12)
-        
-        return VerifiableSSLSocketFactory(
-            delegate = baseFactory,
-            allowedCipherSuites = suiteNames,
-            requireExtendedMasterSecret = requireExtendedMasterSecret,
-            enabledProtocols = protocols
-        )
-    }
+    fun createSSLSocketFactory(
+        trustAnchors: Map<String, InputStream>?,
+        options: TrustAnchorOptions = trustAnchorPolicy,
+        keyManager: X509KeyManager?
+    ): SSLSocketFactory =
+        getOrCreateTlsStack(options, trustAnchors, keyManager).socketFactory
 
     /**
-     * Opens a HttpsURLConnection for the given URL and applies NIAP security settings.
+     * Opens a [HttpsURLConnection] for the given URL and applies NIAP security settings,
+     * reusing the cached [SSLContext] and [SSLSocketFactory] for session resumption and pooling.
      */
-    fun openConnection(url: java.net.URL): javax.net.ssl.HttpsURLConnection {
-        val connection = url.openConnection() as javax.net.ssl.HttpsURLConnection
-        connection.sslSocketFactory = createSSLSocketFactory()
+    fun openConnection(url: URL): HttpsURLConnection =
+        openConnection(url, null, trustAnchorPolicy, null)
+
+    /**
+     * Opens a [HttpsURLConnection] using an optional client-certificate [X509KeyManager].
+     */
+    fun openConnection(url: URL, keyManager: X509KeyManager?): HttpsURLConnection =
+        openConnection(url, null, trustAnchorPolicy, keyManager)
+
+    /**
+     * Opens a [HttpsURLConnection] with optional custom trust anchors and client-certificate
+     * [X509KeyManager], reusing the cached [SSLContext] and [SSLSocketFactory].
+     */
+    fun openConnection(
+        url: URL,
+        trustAnchors: Map<String, InputStream>?,
+        options: TrustAnchorOptions = trustAnchorPolicy,
+        keyManager: X509KeyManager? = null
+    ): HttpsURLConnection {
+        val connection = url.openConnection() as HttpsURLConnection
+        connection.sslSocketFactory = getOrCreateTlsStack(options, trustAnchors, keyManager).socketFactory
         return connection
-    }    /**
-     * Verifies the connection after it has been established.
-     * Enforces hostname verification.
-     */
+    }
 
     /**
      * Verifies the hostname against the SSL session.
@@ -274,33 +385,32 @@ class NiapCertHelper private constructor(
         validator.checkHostname(hostname, session)
     }
 
-    fun configureOkHttp(builder: OkHttpClient.Builder): OkHttpClient.Builder {
-        val trustManager = createTrustManager(trustAnchorPolicy)
-        return configureOkHttp(builder, trustManager)
-    }
+    fun configureOkHttp(builder: OkHttpClient.Builder): OkHttpClient.Builder =
+        configureOkHttp(builder, getOrCreateTlsStack(trustAnchorPolicy, null, null))
 
     fun configureOkHttp(
         builder: OkHttpClient.Builder,
-        trustAnchors: Map<String, java.io.InputStream>,
+        keyManager: X509KeyManager?
+    ): OkHttpClient.Builder =
+        configureOkHttp(builder, getOrCreateTlsStack(trustAnchorPolicy, null, keyManager))
+
+    fun configureOkHttp(
+        builder: OkHttpClient.Builder,
+        trustAnchors: Map<String, InputStream>,
         options: TrustAnchorOptions = trustAnchorPolicy
-    ): OkHttpClient.Builder {
-        val trustManager = createTrustManager(options, trustAnchors)
-        return configureOkHttp(builder, trustManager)
-    }
+    ): OkHttpClient.Builder =
+        configureOkHttp(builder, getOrCreateTlsStack(options, trustAnchors, null))
 
-    private fun configureOkHttp(builder: OkHttpClient.Builder, trustManager: X509TrustManager): OkHttpClient.Builder {
-        val niapTrustManager = NiapX509TrustManager(trustManager, validator)
-        
-        val sslContext = if (enforceTls12) {
-            SSLContext.getInstance("TLSv1.2")
-        } else {
-            SSLContext.getInstance("TLS")
-        }
-        sslContext.init(null, arrayOf(niapTrustManager), null)
+    fun configureOkHttp(
+        builder: OkHttpClient.Builder,
+        trustAnchors: Map<String, InputStream>?,
+        options: TrustAnchorOptions = trustAnchorPolicy,
+        keyManager: X509KeyManager?
+    ): OkHttpClient.Builder =
+        configureOkHttp(builder, getOrCreateTlsStack(options, trustAnchors, keyManager))
 
+    internal fun configureOkHttp(builder: OkHttpClient.Builder, stack: TlsStack): OkHttpClient.Builder {
         val suiteNames = NiapTlsPolicy.suiteNamesForPolicy(allowedCipherSuites, enforceTls12)
-        val protocols = NiapTlsPolicy.allowedProtocols(enforceTls12)
-        
         val connectionSpecBuilder = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
         if (enforceTls12) {
             connectionSpecBuilder.tlsVersions(TlsVersion.TLS_1_2)
@@ -308,19 +418,10 @@ class NiapCertHelper private constructor(
             connectionSpecBuilder.tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
         }
         connectionSpecBuilder.cipherSuites(*suiteNames)
-        
-        val connectionSpec = connectionSpecBuilder.build()
 
-        val socketFactory = VerifiableSSLSocketFactory(
-            delegate = sslContext.socketFactory,
-            allowedCipherSuites = suiteNames,
-            requireExtendedMasterSecret = requireExtendedMasterSecret,
-            enabledProtocols = protocols
-        )
-            
         return builder
-            .sslSocketFactory(socketFactory, niapTrustManager)
-            .connectionSpecs(listOf(connectionSpec))
+            .sslSocketFactory(stack.socketFactory, stack.trustManager)
+            .connectionSpecs(listOf(connectionSpecBuilder.build()))
     }
 
     internal class CombinedTrustManager(
