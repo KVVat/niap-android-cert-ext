@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import java.io.File
+
 pluginManagement {
     repositories {
         google()
@@ -29,15 +31,26 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "niap-android-cert-ext"
+
+val testbedRoot: File = providers.gradleProperty("testbedRoot").orNull
+    ?.takeIf { it.isNotBlank() }
+    ?.let { file(it).canonicalFile }
+    ?: listOf("..", "../../..")
+        .map { file(it).canonicalFile }
+        .firstOrNull { File(it, "testbedui-plugins/common-utils").isDirectory }
+    ?: file("..").canonicalFile
+
+gradle.extra["testbedRoot"] = testbedRoot
+
 include(":cert-lib")
 include(":cert-manager")
-include(":cert-manager-system")
 include(":validator-test-app")
 include(":agent-test")
 include(":cert-test-app")
+include(":cert-manager-system")
 include(":cert-testapp-system")
 include(":strict-browser-app")
 
 include(":common-utils")
-project(":common-utils").projectDir = file("../testbedui-plugins/common-utils")
+project(":common-utils").projectDir = File(testbedRoot, "testbedui-plugins/common-utils")
 

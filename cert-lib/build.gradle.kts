@@ -20,7 +20,7 @@ plugins {
 }
 
 android {
-    namespace = "com.example.niap.cert.ext.validator"
+    namespace = "com.android.niap.cert.validator"
     compileSdk = 34
 
     defaultConfig {
@@ -37,9 +37,19 @@ android {
     buildFeatures {
         aidl = true
     }
+    lint {
+        error += setOf(
+            "PrivateApi",
+            "DiscouragedPrivateApi",
+            "SoonBlockedPrivateApi",
+            "BlockedPrivateApi"
+        )
+        abortOnError = true
+    }
 }
 
 dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     compileOnly("com.squareup.okhttp3:okhttp:4.12.0")
+    testImplementation("junit:junit:4.13.2")
 }

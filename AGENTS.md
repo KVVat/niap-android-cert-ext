@@ -18,10 +18,11 @@ This repository contains **two completely separate implementation tracks** for N
 
 ### Actionable Rules for AI Agents:
 1. **Never reference the wrong directory**: If a task asks you to debug or verify the platform-level strict mTLS/EST enrollment, do **NOT** modify or inspect the files in `cert-manager` or `cert-test-app`. You must edit or reference `cert-manager-system` or `cert-testapp-system`.
-2. **Build Output Name Collision Alert**:
-   - Both `cert-manager` and `cert-manager-system` copy their output to the runner under the same filename: `cert-manager-debug.apk`.
-   - Both `cert-test-app` and `cert-testapp-system` copy their output under `cert-test-app-debug.apk`.
-   - **Always double check which gradle build task you run!** Mixing these up will overwrite the runner's resources with the wrong implementation, leading to silent test failures or incorrect verification results.
+2. **Build Output Naming & Track Selection**:
+   - App-level modules copy their debug APKs to the runner as `cert-manager-debug.apk` (`cert-manager`) and `cert-test-app-debug.apk` (`cert-test-app`).
+   - Platform-track modules copy their debug APKs under distinct names: `cert-manager-system-debug.apk` (`cert-manager-system`) and `cert-testapp-system-debug.apk` (`cert-testapp-system`).
+   - Pass `-PskipTestbedCopy=true` for standalone builds or CI runs so Gradle does not copy APKs into `testbed-core/composeApp/resources/`.
+   - **Always double check which Gradle build task you run!** Mixing up tracks will deploy or verify the wrong implementation.
 3. **Understand which network security config is active**:
    - In the **OS-Level track**, the platform's Network Security Config parser is patched to natively understand `<security-profile name="niap-strict">` (demonstrated in `strict-browser-app`).
    - In the **App-Level track**, standard Android network security config does not support this tag; instead, `cert-lib` parses its own custom XML or operates programmatically.
@@ -177,3 +178,11 @@ All tests must ensure this exact combination is in place.
 6. **JVM unit tests are not enough.** They do not enforce hidden-API restrictions or use the platform TLS stack. Any change touching platform TLS/crypto objects (`SSLSession`, `SSLSocket`, `SSLEngine`, JCA providers, KeyStore) is only "done" after it has been verified on a stock-policy device (e.g. with `tools/tls-lab-repro`).
 
 > The OS-Level track (platform patches built into the OS image, and platform-signed privileged code such as `cert-manager-system`) is the only place where platform-private APIs may be used. If shared code (e.g. `cert-lib`) needs a platform-private path for the OS-Level track, isolate it behind an explicit runtime check with a public-API fallback, and verify both on a stock-policy device and on the patched build.
+
+**Hidden-API guard**: Two automated checks enforce these rules across the four app-level modules (`cert-lib`, `cert-manager`, `validator-test-app`, `cert-test-app`). Run the static source scanner with `tools/check-no-hidden-api.sh` (per-line exemptions require `// hidden-api-check: allow <reason>` and are printed in the report), and run Android Lint with `PrivateApi`/`DiscouragedPrivateApi`/`SoonBlockedPrivateApi`/`BlockedPrivateApi` set to errors via:
+```bash
+./gradlew --console=plain -PskipTestbedCopy=true \
+  :cert-lib:lintDebug :validator-test-app:lintStrictDebug \
+  :cert-manager:lintDebug :cert-test-app:lintDebug
+```
+`tools/package-submission.sh` runs both guards automatically and aborts before building artifacts if either fails.

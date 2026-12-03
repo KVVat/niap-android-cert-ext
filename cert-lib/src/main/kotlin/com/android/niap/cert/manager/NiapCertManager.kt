@@ -47,9 +47,10 @@ import javax.net.ssl.X509TrustManager
  * instance until [close] is called.
  */
 class NiapCertManager(private val context: Context) {
-    private var service: INiapCertManager? = null
-    private var latch = CountDownLatch(1)
-    private var isBinding = false
+@Volatile private var service: INiapCertManager? = null
+@Volatile private var latch = CountDownLatch(1)
+@Volatile private var isBinding = false
+
 
     /**
      * Pending enrollment futures. We keep a strong reference to each callback's
@@ -98,9 +99,9 @@ class NiapCertManager(private val context: Context) {
         isBinding = true
         if (latch.count == 0L) latch = CountDownLatch(1)
         val intent = Intent("com.android.niap.cert.service.BIND").apply {
-            setPackage("com.android.niap.cert.service")
+            setPackage("com.example.niap.cert.ext.manager")
         }
-        Log.d("NiapCertManager", "Initiating bindService to com.android.niap.cert.service")
+        Log.d("NiapCertManager", "Initiating bindService to com.example.niap.cert.ext.manager")
         return context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
     }
 
@@ -217,6 +218,11 @@ class NiapCertManager(private val context: Context) {
      * KeyManager and (optionally) a TrustManager derived from [trustedCaPem].
      * If [trustedCaPem] is null, system trust anchors are used.
      */
+    @Deprecated(
+        message = "A raw SSLContext cannot enforce socket-level NIAP TLS policy (cipher allowlist, protocol pinning, EMS). " +
+            "Use getSslSocketFactory() or NiapCertHelper with getKeyManager() instead.",
+        replaceWith = ReplaceWith("getSslSocketFactory(alias, trustedCaPem)")
+    )
     fun getSslContext(alias: String, trustedCaPem: String? = null): SSLContext {
         val km = getKeyManager(alias)
         val tms = if (trustedCaPem.isNullOrBlank()) null else arrayOf(buildTrustManager(trustedCaPem))
@@ -224,20 +230,43 @@ class NiapCertManager(private val context: Context) {
     }
 
     /**
-     * Performs an mTLS GET request to [protectedUrl] using the enrolled certificate.
+     * Returns an [javax.net.ssl.SSLSocketFactory] backed by [com.android.niap.cert.validator.NiapCertHelper]
+     * using the enrolled client certificate ([getKeyManager]) and enforcing the full NIAP TLS policy
+     * (certificate/revocation validation, cipher suite allowlist, protocol versions, and EMS).
+     */
+    fun getSslSocketFactory(
+        alias: String,
+        trustedCaPem: String? = null,
+        requireExtendedMasterSecret: Boolean = true
+    ): javax.net.ssl.SSLSocketFactory {
+        val helper = com.android.niap.cert.validator.NiapCertHelper.getInstance(context)
+        val km = getKeyManager(alias)
+        val (options, anchors) = buildTrustAnchorParams(trustedCaPem)
+        return helper.getOrCreateTlsStack(
+            options = options,
+            trustAnchors = anchors,
+            keyManager = km,
+            requireEmsOverride = requireExtendedMasterSecret
+        ).socketFactory
+    }
+
+    /**
+     * Performs an mTLS GET request to [protectedUrl] using the enrolled certificate
+     * with full NIAP TLS policy and standard hostname verification.
      *
-     * Kept as a thin convenience wrapper around [getSslContext]; new callers should
-     * use [getKeyManager] / [getSslContext] directly with their preferred HTTP stack.
      * Returns "HTTP <code>\n<body>" or "ERROR\n<message>".
      */
     fun verifyMtls(alias: String, protectedUrl: String, trustedCaPem: String): String {
         return try {
-            val sslCtx = getSslContext(alias, trustedCaPem)
-            val tm = buildTrustManager(trustedCaPem)
-            val client = OkHttpClient.Builder()
-                .sslSocketFactory(sslCtx.socketFactory, tm)
-                .hostnameVerifier { _, _ -> true }
-                .build()
+            val helper = com.android.niap.cert.validator.NiapCertHelper.getInstance(context)
+            val km = getKeyManager(alias)
+            val (options, anchors) = buildTrustAnchorParams(trustedCaPem)
+            val client = helper.configureOkHttp(
+                builder = OkHttpClient.Builder(),
+                trustAnchors = anchors,
+                options = options,
+                keyManager = km
+            ).build()
             val response = client.newCall(Request.Builder().url(protectedUrl).get().build()).execute()
             val code = response.code
             val body = response.body?.string()?.trim() ?: ""
@@ -252,6 +281,17 @@ class NiapCertManager(private val context: Context) {
     // -------------------------------------------------------------------------
     // Internal helpers
     // -------------------------------------------------------------------------
+
+    private fun buildTrustAnchorParams(
+        trustedCaPem: String?
+    ): Pair<com.android.niap.cert.validator.NiapCertHelper.TrustAnchorOptions, Map<String, java.io.InputStream>?> {
+        return if (trustedCaPem.isNullOrBlank()) {
+            com.android.niap.cert.validator.NiapCertHelper.TrustAnchorOptions.SYSTEM_CA_ONLY to null
+        } else {
+            com.android.niap.cert.validator.NiapCertHelper.TrustAnchorOptions.USER_CA_ONLY to
+                mapOf("ca" to trustedCaPem.byteInputStream())
+        }
+    }
 
     private fun buildTrustManager(caPem: String): X509TrustManager {
         val cf = CertificateFactory.getInstance("X.509")
