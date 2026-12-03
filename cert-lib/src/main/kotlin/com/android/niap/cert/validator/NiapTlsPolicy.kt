@@ -27,12 +27,14 @@ import javax.net.ssl.ExtendedSSLSession
 /**
  * Single source of truth for the NIAP TLS protocol and cipher suite policy.
  *
- * NOTE (placeholder): The built-in [APPROVED_SUITES] table below is a placeholder list
- * to be aligned with the current NIAP-approved cipher suite list. Update this single table
- * when aligning with the final PP / evaluation target.
+ * The built-in [APPROVED_SUITES] table is the AEAD subset of the NIST SP 800-52 Rev. 2
+ * recommended cipher suites supported by the platform TLS stack (AES-CCM suites are also
+ * SP 800-52 Rev. 2-approved but are not offered by the platform TLS stack; ChaCha20-Poly1305
+ * is not a FIPS-approved algorithm and is therefore refused).
  *
- * XML `<allowed-cipher-suites>` configuration may only narrow this list; unknown or
- * non-approved cipher suite names are rejected when loading configuration.
+ * XML `<allowed-cipher-suites>` configuration may only narrow this list further (for example,
+ * AES-256-only if an evaluation requires it); unknown or non-approved cipher suite names are
+ * rejected when loading configuration.
  */
 object NiapTlsPolicy {
 
@@ -141,8 +143,8 @@ object NiapTlsPolicy {
     )
 
     /**
-     * Built-in NIAP-approved cipher suites with IANA code points.
-     * Placeholder list — edit here as the single source of truth.
+     * Built-in approved cipher suites with IANA code points: the AEAD subset of the
+     * NIST SP 800-52 Rev. 2 recommended cipher suites supported by the platform TLS stack.
      */
     val APPROVED_SUITES: List<CipherSuite> = listOf(
         // TLS 1.3

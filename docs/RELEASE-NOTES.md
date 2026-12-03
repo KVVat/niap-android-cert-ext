@@ -54,7 +54,7 @@ Stock-policy Android 16 (API 36) devices do not expose `javax.net.ssl.ExtendedSS
 
 * **Session-aware trust manager & fail-closed session-less path**: `NiapX509TrustManager` and `CombinedTrustManager` extend `X509ExtendedTrustManager`; the legacy 2-argument `checkServerTrusted(chain, authType)` fails closed because it lacks an `SSLSession` to verify OCSP stapling.
 * **Extended Master Secret (EMS, RFC 7627)**: Enforced on all TLS 1.2 handshakes (`<require-extended-master-secret>true</require-extended-master-secret>`). Servers omitting extension `0x0017` are aborted with a fatal alert and `SSLHandshakeException`.
-* **Cipher allowlist validation**: `NiapTlsPolicy.APPROVED_SUITES` is the single source of truth. XML `<allowed-cipher-suites>` may only narrow the built-in list; any unknown or non-approved suite throws `IllegalArgumentException` at config load.
+* **Cipher allowlist validation**: `NiapTlsPolicy.APPROVED_SUITES` (`0x1301`, `0x1302`, `0xC02B`, `0xC02F`, `0xC02C`, `0xC030`) is the AEAD subset of the NIST SP 800-52 Rev. 2 recommended cipher suites supported by the platform TLS stack (AES-CCM suites are also SP 800-52 Rev. 2-approved but are not offered by the platform TLS stack; ChaCha20-Poly1305 is not a FIPS-approved algorithm and is therefore refused). XML `<allowed-cipher-suites>` may only narrow this list further (e.g. AES-256-only if an evaluation requires it); any unknown or non-approved suite throws `IllegalArgumentException` at config load.
 * **`SSLContext` caching & client certificates**: `NiapCertHelper` caches `SSLContext`/`TrustManager`/`SSLSocketFactory` tuples to preserve session caches and adds `X509KeyManager` overloads. `NiapCertManager.getSslContext(...)` is `@Deprecated`.
 * **Hostname verification & `EstClient` fail-closed**: Removed permissive `hostnameVerifier { _, _ -> true }` bypasses from `EstClient` and `CertTestActivity`. `EstClient.acquireCertificate()` now fails closed on custom CA PEM parsing/configuration errors instead of falling back to system CAs.
 * **Key-type validation restored**: `NiapCertValidator` explicitly rejects unsupported public key types (anything other than EC or RSA) rather than silently allowing them.
@@ -80,12 +80,11 @@ All device tests were run under **stock hidden-API policy** (`hidden_api_policy 
 
 ---
 
-## 6. Known Limitations and Open Items
+## 6. Known Limitations
 
-1. **Placeholder cipher suite allowlist**: `NiapTlsPolicy.APPROVED_SUITES` (`0x1301`, `0x1302`, `0xC02B`, `0xC02F`, `0xC02C`, `0xC030`) is a placeholder pending confirmation of the current NIAP-approved cipher suite list from the internal reviewer.
-2. **Mandatory OCSP stapling**: Stapled OCSP is hard-enforced with no override and no CRL/online-OCSP fallback. Endpoints whose CA does not operate an OCSP responder (e.g., Let's Encrypt) or servers that do not staple a valid SHA-384/SHA-512 OCSP response cannot be used.
-3. **Resumed sessions**: On resumed TLS handshakes, the platform TLS stack does not re-invoke `checkServerTrusted`; certificate chain and stapled OCSP checks run on full handshakes only.
-4. **API ≤ 36 scope**: TLS 1.3-only servers and `SSLEngine`-based connections are unsupported on API ≤ 36 (fail closed). TLS 1.3 with mandatory OCSP stapling on API ≤ 36 requires the OS-integrated platform version.
+1. **Mandatory OCSP stapling**: Stapled OCSP is hard-enforced with no override and no CRL/online-OCSP fallback. Endpoints whose CA does not operate an OCSP responder (e.g., Let's Encrypt) or servers that do not staple a valid SHA-384/SHA-512 OCSP response cannot be used.
+2. **Resumed sessions**: On resumed TLS handshakes, the platform TLS stack does not re-invoke `checkServerTrusted`; certificate chain and stapled OCSP checks run on full handshakes only.
+3. **API ≤ 36 scope**: TLS 1.3-only servers and `SSLEngine`-based connections are unsupported on API ≤ 36 (fail closed). TLS 1.3 with mandatory OCSP stapling on API ≤ 36 requires the OS-integrated platform version.
 
 ---
 

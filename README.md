@@ -91,10 +91,10 @@ Because TLS 1.3 encrypts the server certificate and `status_request` extensions,
 
 ### TLS Protocol & Cipher Suite Enforcement
 * **Enabled Protocols**: On **API 37+**, **TLS 1.3** and **TLS 1.2** are enabled by default (`<enforce-tls-1-2>false</enforce-tls-1-2>`), and setting `<enforce-tls-1-2>true</enforce-tls-1-2>` pins connections strictly to **TLS 1.2**. On **API ≤ 36**, `cert-lib` automatically restricts connections to **TLS 1.2 only** regardless of `<enforce-tls-1-2>` so that stapled OCSP responses can be read from the plaintext TLS 1.2 `CertificateStatus` message. TLS 1.1 and earlier are disabled by the Android platform (`minSdk = 32+`).
-* **Built-in Cipher Allowlist (`NiapTlsPolicy.APPROVED_SUITES`)**:
+* **Built-in Cipher Allowlist (`NiapTlsPolicy.APPROVED_SUITES`)**: The AEAD subset of the NIST SP 800-52 Rev. 2 recommended cipher suites supported by the platform TLS stack (AES-CCM suites are also SP 800-52 Rev. 2-approved but are not offered by the platform TLS stack; ChaCha20-Poly1305 is not a FIPS-approved algorithm and is therefore refused):
   * **TLS 1.3** *(API 37+ only)*: `TLS_AES_128_GCM_SHA256` (`0x1301`), `TLS_AES_256_GCM_SHA384` (`0x1302`)
   * **TLS 1.2**: `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` (`0xC02B`), `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` (`0xC02F`), `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` (`0xC02C`), `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` (`0xC030`)
-* **XML Allowlist Narrowing**: `<allowed-cipher-suites>` may only narrow `NiapTlsPolicy.APPROVED_SUITES`. Omitting it or leaving it empty applies the full built-in allowlist. Specifying any unknown or non-approved cipher suite fails configuration loading (`NiapCertHelper.fromConfig()`) with `IllegalArgumentException`.
+* **XML Allowlist Narrowing**: `<allowed-cipher-suites>` may only narrow `NiapTlsPolicy.APPROVED_SUITES` further (for example, AES-256-only if an evaluation requires it). Omitting it or leaving it empty applies the full built-in allowlist. Specifying any unknown or non-approved cipher suite fails configuration loading (`NiapCertHelper.fromConfig()`) with `IllegalArgumentException`.
 * **TLS 1.2 Enforcement**: The configured TLS 1.2 allowlist is applied directly to the socket and `ConnectionSpec`, so only approved TLS 1.2 suites are advertised in `ClientHello`.
 * **TLS 1.3 Platform Limitation (API 37+)**: On API 37+ when TLS 1.3 is enabled, the platform TLS stack (Conscrypt) always advertises `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256` in `ClientHello`; applications cannot remove individual TLS 1.3 suites from `ClientHello`. To enforce the NIAP allowlist, `VerifiableSSLSocketFactory` inspects the `ServerHello` on the wire and immediately aborts the handshake (sending a fatal `handshake_failure` alert and throwing `SSLHandshakeException`) if the server selects any suite outside the allowlist. Thus, `TLS_CHACHA20_POLY1305_SHA256` may be advertised in `ClientHello` on API 37+ when TLS 1.3 is enabled, but it is **never negotiated**. On API ≤ 36 (or on API 37+ with `<enforce-tls-1-2>true</enforce-tls-1-2>`), TLS 1.3 is not offered and no TLS 1.3 suites appear in `ClientHello`.
 * **Extended Master Secret (EMS, RFC 7627)**: Required on all TLS 1.2 connections by default (`<require-extended-master-secret>true</require-extended-master-secret>`). If a TLS 1.2 `ServerHello` omits the EMS extension (`0x0017`), the handshake is rejected with a fatal alert and `SSLHandshakeException`.
@@ -156,8 +156,9 @@ Validation and TLS rules are loaded declaratively from `res/xml/niap_security_co
         <tld>*.EDU</tld>
     </prohibited-tld-wildcards>
 
-    <!-- List of allowed cipher suites (may only narrow NiapTlsPolicy.APPROVED_SUITES).
-         If empty or omitted, the full built-in NIAP allowlist is used.
+    <!-- List of allowed cipher suites (may only narrow NiapTlsPolicy.APPROVED_SUITES,
+         the AEAD subset of NIST SP 800-52 Rev. 2 recommended suites supported by the platform TLS stack).
+         If empty or omitted, the full built-in allowlist is used.
          Unknown or non-approved suite names throw IllegalArgumentException at config load. -->
     <allowed-cipher-suites>
         <cipher>TLS_AES_128_GCM_SHA256</cipher>
