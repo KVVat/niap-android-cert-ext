@@ -67,7 +67,7 @@ SCENARIO_EXPECTED=(
   "200 (good SHA-384 staple; repeat=2 -> resumed=true)"
   "FAIL (OCSP revoked)"
   "FAIL (missing OCSP staple)"
-  "FAIL strict (SHA-256 OCSP) / 200 relaxed"
+  "FAIL (SHA-256-signed OCSP response)"
   "FAIL (unauthorized OCSP responder)"
   "FAIL without cert / 200 with niap-lab-client.p12"
   "FAIL (TLS 1.3 ChaCha20 not allowed)"
@@ -75,7 +75,7 @@ SCENARIO_EXPECTED=(
   "200 (TLS 1.2 AES-256-GCM)"
   "200 (TLS 1.2 AES-128-GCM)"
   "200 on API 37+ (TLS 1.3 AES-256-GCM) / FAIL on API <=36"
-  "FAIL strict (no EMS) / 200 relaxed"
+  "FAIL (no Extended Master Secret)"
   "FAIL (corrupt OCSP staple)"
 )
 
