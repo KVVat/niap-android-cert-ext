@@ -135,7 +135,7 @@ class VerifiableSSLSocketFactoryTest {
             extensions = listOf(0x002B to byteArrayOf(0x03, 0x04))
         )
         val wire = wrapRecord(0x16, wrapHandshake(0x02, sh))
-        assertEquals(ServerHelloValidator.Result.PassThrough, ServerHelloValidator.inspect(wire))
+        assertEquals(ServerHelloValidator.Result.PassThrough(isTls13 = true), ServerHelloValidator.inspect(wire))
     }
 
     @Test
@@ -231,7 +231,7 @@ class VerifiableSSLSocketFactoryTest {
             )
         )
         assertEquals(
-            ServerHelloValidator.Result.PassThrough,
+            ServerHelloValidator.Result.PassThrough(isTls13 = true),
             ServerHelloValidator.inspect(
                 wire = tls13Wire,
                 requireEms = true,
@@ -250,7 +250,7 @@ class VerifiableSSLSocketFactoryTest {
             )
         )
         assertEquals(
-            ServerHelloValidator.Result.PassThrough,
+            ServerHelloValidator.Result.PassThrough(isTls13 = false),
             ServerHelloValidator.inspect(
                 wire = tls12Wire,
                 requireEms = true,
@@ -383,5 +383,220 @@ class VerifiableSSLSocketFactoryTest {
         } catch (e: IllegalArgumentException) {
             assertTrue(e.message!!.contains("TLS_NON_EXISTENT_SUITE"))
         }
+    }
+
+    private fun buildCertificateStatusBody(
+        ocspDer: ByteArray,
+        statusType: Int = 0x01,
+        declaredLength: Int = ocspDer.size
+    ): ByteArray = ByteArrayOutputStream().apply {
+        write(statusType and 0xFF)
+        write((declaredLength ushr 16) and 0xFF)
+        write((declaredLength ushr 8) and 0xFF)
+        write(declaredLength and 0xFF)
+        write(ocspDer)
+    }.toByteArray()
+
+    @Test
+    fun wireCapture_tls12SeparateRecords_capturesOcspAndReplaysIntact() {
+        val fakeOcsp = byteArrayOf(0x30, 0x09, 0x0A, 0x01, 0x00, 0xA0.toByte(), 0x04, 0x01, 0x02, 0x03, 0x04)
+        val sh = wrapRecord(0x16, wrapHandshake(0x02, buildServerHelloBody(extensions = listOf(0x0017 to ByteArray(0)))))
+        val cert = wrapRecord(0x16, wrapHandshake(0x0B, ByteArray(128) { 0x42 }))
+        val status = wrapRecord(0x16, wrapHandshake(0x16, buildCertificateStatusBody(fakeOcsp)))
+        val done = wrapRecord(0x16, wrapHandshake(0x0E, ByteArray(0)))
+        val appData = wrapRecord(0x17, byteArrayOf(0x55, 0x66, 0x77))
+        val fullWire = sh + cert + status + done + appData
+
+        val capture = WireOcspCapture()
+        val readBack = EmsVerifyingInputStream(
+            delegateIn = ByteArrayInputStream(fullWire),
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints,
+            ocspCapture = capture
+        ) { fail("Unexpected rejection") }.readBytes()
+
+        assertArrayEquals(fullWire, readBack)
+        assertFalse(capture.negotiatedTls13)
+        assertArrayEquals(fakeOcsp, capture.ocspResponse)
+    }
+
+    @Test
+    fun wireCapture_tls12MultipleMessagesInSingleRecord_capturesOcspAndReplaysIntact() {
+        val fakeOcsp = ByteArray(64) { (it * 3 + 7).toByte() }
+        val combinedHandshake =
+            wrapHandshake(0x02, buildServerHelloBody(extensions = listOf(0x0017 to ByteArray(0)))) +
+                wrapHandshake(0x0B, ByteArray(40) { 0x11 }) +
+                wrapHandshake(0x16, buildCertificateStatusBody(fakeOcsp)) +
+                wrapHandshake(0x0C, ByteArray(32) { 0x22 }) +
+                wrapHandshake(0x0E, ByteArray(0))
+        val fullWire = wrapRecord(0x16, combinedHandshake)
+
+        val capture = WireOcspCapture()
+        val readBack = EmsVerifyingInputStream(
+            delegateIn = ByteArrayInputStream(fullWire),
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints,
+            ocspCapture = capture
+        ) { fail("Unexpected rejection") }.readBytes()
+
+        assertArrayEquals(fullWire, readBack)
+        assertArrayEquals(fakeOcsp, capture.ocspResponse)
+    }
+
+    @Test
+    fun wireCapture_tls12FragmentedAcrossRecordsAndSmallReads_capturesOcsp() {
+        val fakeOcsp = ByteArray(90) { (it + 0x10).toByte() }
+        val sh = wrapRecord(0x16, wrapHandshake(0x02, buildServerHelloBody(extensions = listOf(0x0017 to ByteArray(0)))))
+        val statusMsg = wrapHandshake(0x16, buildCertificateStatusBody(fakeOcsp))
+        val statusFrag1 = wrapRecord(0x16, statusMsg.copyOfRange(0, 17))
+        val statusFrag2 = wrapRecord(0x16, statusMsg.copyOfRange(17, 51))
+        val statusFrag3 = wrapRecord(0x16, statusMsg.copyOfRange(51, statusMsg.size))
+        val done = wrapRecord(0x16, wrapHandshake(0x0E, ByteArray(0)))
+        val fullWire = sh + statusFrag1 + statusFrag2 + statusFrag3 + done
+
+        val drip = object : InputStream() {
+            var pos = 0
+            override fun read(): Int = if (pos < fullWire.size) fullWire[pos++].toInt() and 0xFF else -1
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos >= fullWire.size) return -1
+                val n = minOf(3, len, fullWire.size - pos)
+                System.arraycopy(fullWire, pos, b, off, n)
+                pos += n
+                return n
+            }
+        }
+
+        val capture = WireOcspCapture()
+        val readBack = EmsVerifyingInputStream(
+            delegateIn = drip,
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints,
+            ocspCapture = capture
+        ) { fail("Unexpected rejection") }.readBytes()
+
+        assertArrayEquals(fullWire, readBack)
+        assertArrayEquals(fakeOcsp, capture.ocspResponse)
+    }
+
+    @Test
+    fun wireCapture_nonOcspStatusType_isRejected() {
+        val sh = wrapRecord(0x16, wrapHandshake(0x02, buildServerHelloBody(extensions = listOf(0x0017 to ByteArray(0)))))
+        val badStatus = wrapRecord(0x16, wrapHandshake(0x16, buildCertificateStatusBody(byteArrayOf(1, 2, 3), statusType = 2)))
+        val fullWire = sh + badStatus
+
+        var rejectedCount = 0
+        val stream = EmsVerifyingInputStream(
+            delegateIn = ByteArrayInputStream(fullWire),
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints,
+            ocspCapture = WireOcspCapture()
+        ) { rejectedCount++ }
+
+        try {
+            stream.readBytes()
+            fail("Expected SSLHandshakeException for non-OCSP status_type")
+        } catch (e: SSLHandshakeException) {
+            assertTrue("Unexpected message: ${e.message}", e.message!!.contains("status_type"))
+        }
+        assertEquals(1, rejectedCount)
+    }
+
+    @Test
+    fun wireCapture_malformedAndTruncatedCertificateStatus_isRejected() {
+        val sh = wrapRecord(0x16, wrapHandshake(0x02, buildServerHelloBody(extensions = listOf(0x0017 to ByteArray(0)))))
+
+        // Length mismatch inside CertificateStatus body
+        val mismatchStatus = wrapRecord(
+            0x16,
+            wrapHandshake(0x16, buildCertificateStatusBody(byteArrayOf(1, 2, 3, 4), declaredLength = 10))
+        )
+        var rejected1 = 0
+        try {
+            EmsVerifyingInputStream(
+                delegateIn = ByteArrayInputStream(sh + mismatchStatus),
+                requireEms = true,
+                allowedCipherSuites = defaultAllowedCodePoints,
+                ocspCapture = WireOcspCapture()
+            ) { rejected1++ }.readBytes()
+            fail("Expected SSLHandshakeException for length mismatch")
+        } catch (e: SSLHandshakeException) {
+            assertTrue("Unexpected message: ${e.message}", e.message!!.contains("CertificateStatus"))
+        }
+        assertEquals(1, rejected1)
+
+        // Truncated EOF mid-CertificateStatus
+        val statusMsg = wrapHandshake(0x16, buildCertificateStatusBody(ByteArray(40) { 0x33 }))
+        val truncatedRecord = wrapRecord(0x16, statusMsg.copyOfRange(0, 20))
+        var rejected2 = 0
+        try {
+            EmsVerifyingInputStream(
+                delegateIn = ByteArrayInputStream(sh + truncatedRecord),
+                requireEms = true,
+                allowedCipherSuites = defaultAllowedCodePoints,
+                ocspCapture = WireOcspCapture()
+            ) { rejected2++ }.readBytes()
+            fail("Expected SSLHandshakeException for truncated CertificateStatus")
+        } catch (e: SSLHandshakeException) {
+            assertTrue("Unexpected message: ${e.message}", e.message!!.contains("CertificateStatus"))
+        }
+        assertEquals(1, rejected2)
+    }
+
+    @Test
+    fun wireCapture_resumedTls12CcsAndTls13_stopTappingCleanly() {
+        // Resumed TLS 1.2: ServerHello followed by ChangeCipherSpec + encrypted Finished
+        val sh12 = wrapRecord(0x16, wrapHandshake(0x02, buildServerHelloBody(extensions = listOf(0x0017 to ByteArray(0)))))
+        val ccs = wrapRecord(0x14, byteArrayOf(0x01))
+        val encFin = wrapRecord(0x16, ByteArray(48) { 0x7E }) // encrypted bytes, not plaintext handshake
+        val resumedWire = sh12 + ccs + encFin
+
+        val capture12 = WireOcspCapture()
+        val read12 = EmsVerifyingInputStream(
+            delegateIn = ByteArrayInputStream(resumedWire),
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints,
+            ocspCapture = capture12
+        ) { fail("Unexpected rejection on resumed TLS 1.2") }.readBytes()
+        assertArrayEquals(resumedWire, read12)
+        assertFalse(capture12.negotiatedTls13)
+        assertEquals(null, capture12.ocspResponse)
+
+        // TLS 1.3: ServerHello followed by encrypted ApplicationData
+        val sh13 = wrapRecord(
+            0x16,
+            wrapHandshake(
+                0x02,
+                buildServerHelloBody(
+                    cipherSuite = 0x1301,
+                    extensions = listOf(0x002B to byteArrayOf(0x03, 0x04))
+                )
+            )
+        )
+        val app13 = wrapRecord(0x17, ByteArray(64) { 0x5A })
+        val tls13Wire = sh13 + app13
+
+        val capture13 = WireOcspCapture()
+        val read13 = EmsVerifyingInputStream(
+            delegateIn = ByteArrayInputStream(tls13Wire),
+            requireEms = true,
+            allowedCipherSuites = defaultAllowedCodePoints,
+            ocspCapture = capture13
+        ) { fail("Unexpected rejection on TLS 1.3") }.readBytes()
+        assertArrayEquals(tls13Wire, read13)
+        assertTrue(capture13.negotiatedTls13)
+        assertEquals(null, capture13.ocspResponse)
+    }
+
+    @Test
+    fun wireOcspRegistry_correlatesRegisteredSocket() {
+        val sslSocket = javax.net.ssl.SSLContext.getDefault().socketFactory.createSocket() as javax.net.ssl.SSLSocket
+        val capture = WireOcspCapture().apply { ocspResponse = byteArrayOf(0x30, 0x03, 0x0A, 0x01, 0x00) }
+        WireOcspRegistry.register(sslSocket, capture)
+
+        val lookedUp = WireOcspRegistry.lookup(sslSocket)
+        assertEquals(capture, lookedUp)
+        assertArrayEquals(capture.ocspResponse, lookedUp?.ocspResponse)
+        assertEquals(null, WireOcspRegistry.lookup(null))
+        sslSocket.close()
     }
 }
