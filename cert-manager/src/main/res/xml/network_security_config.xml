@@ -15,6 +15,7 @@
  limitations under the License.
 -->
 <network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="true">testrfc7030.com</domain>
         <domain includeSubdomains="true">localhost</domain>
