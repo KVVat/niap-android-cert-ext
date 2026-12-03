@@ -63,7 +63,7 @@ escape_md() {
 }
 
 LINE_NO=0
-while IFS=$'\t' read -r CASE ARGS_TMPL EXPECTED NOTES; do
+while IFS=$'\t' read -r CASE ARGS_TMPL EXPECTED NOTES <&3; do
   LINE_NO=$((LINE_NO + 1))
   [ "$LINE_NO" -eq 1 ] && continue
   [ -z "${CASE:-}" ] && continue
@@ -83,7 +83,7 @@ while IFS=$'\t' read -r CASE ARGS_TMPL EXPECTED NOTES; do
     STAPLE_OR_RESUMED="n/a"
 
     if [[ "$CASE" == resumption-* ]]; then
-      RES_OUT="$(REPEAT="$RESUMPTION_REPEAT" "$SCRIPT_DIR/run_resumption.sh" "$CASE" "$TYPE" -- "${S_ARGS[@]}" || true)"
+      RES_OUT="$(REPEAT="$RESUMPTION_REPEAT" "$SCRIPT_DIR/run_resumption.sh" "$CASE" "$TYPE" -- ${S_ARGS[@]+"${S_ARGS[@]}"} </dev/null || true)"
       printf '%s\n' "$RES_OUT" > "$LOG_DIR/$CASE.$TYPE.resumption.txt"
       SUMMARY="$(printf '%s\n' "$RES_OUT" | grep '^case=' | tail -1 || true)"
       STAPLE_OR_RESUMED="resumed=$(extract_field "$SUMMARY" resumed)"
@@ -97,7 +97,7 @@ while IFS=$'\t' read -r CASE ARGS_TMPL EXPECTED NOTES; do
           CASE_EXTRA="$MTLS_PART"
         fi
       fi
-      SUMMARY="$(EXTRA_EXTRAS="$CASE_EXTRA" "$SCRIPT_DIR/run_case.sh" "$CASE" "$TYPE" -- "${S_ARGS[@]}" || true)"
+      SUMMARY="$(EXTRA_EXTRAS="$CASE_EXTRA" "$SCRIPT_DIR/run_case.sh" "$CASE" "$TYPE" -- ${S_ARGS[@]+"${S_ARGS[@]}"} </dev/null || true)"
       STAPLE_OR_RESUMED="staple=$(extract_field "$SUMMARY" staple)"
     fi
 
@@ -134,7 +134,7 @@ while IFS=$'\t' read -r CASE ARGS_TMPL EXPECTED NOTES; do
       "$(escape_md "$DETAIL")" \
       "$(escape_md "$NOTES")" >> "$TMP_ROWS"
   done
-done < "$EXPECTED_FILE"
+done 3< "$EXPECTED_FILE"
 
 {
   echo "# TLS Lab Reproduction Matrix Report"
