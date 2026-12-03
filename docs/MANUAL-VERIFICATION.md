@@ -193,7 +193,7 @@ check() {   # usage: check <port> [extra am-start arguments...]
   adb shell am start -S -W -n com.example.niap.cert.ext.testapp/.MainActivity \
     -e openurl "https://localhost:$port/" -e ca_b64 "$CA_B64" "$@" >/dev/null
   sleep 8
-  adb logcat -d -s NetworkWorker | grep -E "Request [0-9]+/|Exception"
+  adb logcat -d -s NetworkWorker | grep -E "Request [0-9]+/|Exception|ALERT"
 }
 ```
 
