@@ -104,15 +104,30 @@ cleanup() {
     wait "$SPID" 2>/dev/null || true
     SPID=""
   fi
+  pkill -f "s_server -accept $PORT" 2>/dev/null || true
 }
 trap cleanup EXIT
 
 pkill -f "s_server -accept $PORT" 2>/dev/null || true
 
-"$O" s_server -accept "$PORT" \
-  -cert "$PKI_DIR/server.crt" \
-  -key "$PKI_DIR/server.key" \
-  -www -trace "$@" >"$SLOG" 2>&1 &
+# Use a PTY (macOS `script`) or `stdbuf -oL` so s_server -trace flushes line-by-line
+# instead of block-buffering 4 KB and truncating the final connection's trace on exit.
+if command -v stdbuf >/dev/null 2>&1; then
+  stdbuf -oL "$O" s_server -accept "$PORT" \
+    -cert "$PKI_DIR/server.crt" \
+    -key "$PKI_DIR/server.key" \
+    -www -trace "$@" >"$SLOG" 2>&1 &
+elif [ "$(uname -s)" = "Darwin" ] && command -v script >/dev/null 2>&1; then
+  script -q /dev/null "$O" s_server -accept "$PORT" \
+    -cert "$PKI_DIR/server.crt" \
+    -key "$PKI_DIR/server.key" \
+    -www -trace "$@" >"$SLOG" 2>&1 &
+else
+  "$O" s_server -accept "$PORT" \
+    -cert "$PKI_DIR/server.crt" \
+    -key "$PKI_DIR/server.key" \
+    -www -trace "$@" >"$SLOG" 2>&1 &
+fi
 SPID=$!
 
 sleep 0.5
@@ -217,8 +232,8 @@ for idx, seg in enumerate(segments, 1):
     m_sh = re.search(r'(ServerHello, Length=\d+\n.*?)(?=\n(?:Sent|Received)\s+(?:TLS\s+)?Record|\Z)', seg, re.S)
     sh = m_sh.group(1) if m_sh else ""
 
-    # ClientHello offers
-    psk = "yes" if "extension_type=pre_shared_key" in ch else "no"
+    # ClientHello offers (OpenSSL 3.x prints pre_shared_key(41); OpenSSL 4.x prints psk(41))
+    psk = "yes" if re.search(r'extension_type=(?:pre_shared_key|psk)\(41\)', ch) else "no"
 
     m_tkt = re.search(r'extension_type=session_ticket\(35\),\s*length=(\d+)', ch)
     if not m_tkt:
@@ -257,12 +272,12 @@ for idx, seg in enumerate(segments, 1):
 
     # Detect server-reported reuse:
     # 1) Explicit "Reused," line from s_server
-    # 2) TLS 1.3 ServerHello includes extension_type=pre_shared_key
+    # 2) TLS 1.3 ServerHello includes extension_type=pre_shared_key(41) / psk(41)
     # 3) TLS 1.2 abbreviated handshake: ServerHello present, Finished sent, no Certificate sent
     reused = False
     if "Reused," in seg:
         reused = True
-    elif "extension_type=pre_shared_key" in sh:
+    elif re.search(r'extension_type=(?:pre_shared_key|psk)\(41\)', sh):
         reused = True
     elif sh and "Finished," in seg and not re.search(r'\bCertificate,\s*Length=', seg):
         reused = True
