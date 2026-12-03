@@ -16,6 +16,7 @@
 
 package com.android.niap.cert.validator
 
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -362,6 +363,106 @@ class OcspStapleValidatorTest {
             assertTrue(
                 "Expected platform API unavailable message, got: ${e.message}",
                 e.message!!.contains("platform API unavailable")
+            )
+        }
+    }
+
+    @After
+    fun resetPolicyState() {
+        NiapTlsPolicy.resetCapabilityStateForTesting()
+    }
+
+    private fun fakeTls12Session(): SSLSession = object : SSLSession {
+        override fun getId(): ByteArray = ByteArray(0)
+        override fun getSessionContext(): SSLSessionContext? = null
+        override fun getCreationTime(): Long = 0L
+        override fun getLastAccessedTime(): Long = 0L
+        override fun invalidate() = Unit
+        override fun isValid(): Boolean = true
+        override fun putValue(name: String?, value: Any?) = Unit
+        override fun getValue(name: String?): Any? = null
+        override fun removeValue(name: String?) = Unit
+        override fun getValueNames(): Array<String> = emptyArray()
+        override fun getPeerCertificates(): Array<Certificate> = emptyArray()
+        override fun getLocalCertificates(): Array<Certificate>? = null
+        @Deprecated("Deprecated in Java")
+        override fun getPeerCertificateChain(): Array<javax.security.cert.X509Certificate> = emptyArray()
+        override fun getPeerPrincipal(): Principal? = null
+        override fun getLocalPrincipal(): Principal? = null
+        override fun getCipherSuite(): String = "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+        override fun getProtocol(): String = "TLSv1.2"
+        override fun getPeerHost(): String = "localhost"
+        override fun getPeerPort(): Int = 443
+        override fun getPacketBufferSize(): Int = 16384
+        override fun getApplicationBufferSize(): Int = 16384
+    }
+
+    @Test
+    fun withoutPublicApi_usesWireCapturedGoodAndRevokedStaples() {
+        NiapTlsPolicy.overridePublicStapleApiAvailable = false
+        val tm = NiapX509TrustManager(fakeTrustManager(), NiapCertValidator())
+
+        val goodSocket = fakeSslSocket(fakeTls12Session())
+        WireOcspRegistry.register(goodSocket, WireOcspCapture().apply { ocspResponse = loadResource("good.der") })
+        tm.checkServerTrusted(arrayOf(leafCert, caCert), "ECDHE_ECDSA", goodSocket)
+
+        val revokedSocket = fakeSslSocket(fakeTls12Session())
+        WireOcspRegistry.register(revokedSocket, WireOcspCapture().apply { ocspResponse = loadResource("revoked.der") })
+        try {
+            tm.checkServerTrusted(arrayOf(leafCert, caCert), "ECDHE_ECDSA", revokedSocket)
+            fail("Expected CertificateException for wire-captured revoked staple")
+        } catch (e: CertificateException) {
+            val cause = e.cause
+            assertTrue("Expected CertPathValidatorException cause, got $cause", cause is CertPathValidatorException)
+            assertEquals(CertPathValidatorException.BasicReason.REVOKED, (cause as CertPathValidatorException).reason)
+        }
+    }
+
+    @Test
+    fun withoutPublicApi_missingWireStapleReportsServerDidNotStaple() {
+        NiapTlsPolicy.overridePublicStapleApiAvailable = false
+        val tm = NiapX509TrustManager(fakeTrustManager(), NiapCertValidator())
+
+        val socket = fakeSslSocket(fakeTls12Session())
+        WireOcspRegistry.register(socket, WireOcspCapture()) // no CertificateStatus received
+
+        try {
+            tm.checkServerTrusted(arrayOf(leafCert, caCert), "ECDHE_ECDSA", socket)
+            fail("Expected CertificateException when wire capture has no staple")
+        } catch (e: CertificateException) {
+            assertEquals(
+                "Revocation status unavailable: server did not staple an OCSP response (OCSP stapling is required)",
+                e.message
+            )
+        }
+    }
+
+    @Test
+    fun withoutPublicApi_sslEngineAndTls13FailWithInaccessibleMessage() {
+        NiapTlsPolicy.overridePublicStapleApiAvailable = false
+        val tm = NiapX509TrustManager(fakeTrustManager(), NiapCertValidator())
+
+        // SSLEngine handshake
+        try {
+            tm.checkServerTrusted(arrayOf(leafCert, caCert), "ECDHE_ECDSA", fakeSslEngine(fakeTls12Session()))
+            fail("Expected CertificateException for SSLEngine without public API")
+        } catch (e: CertificateException) {
+            assertTrue(
+                "Expected inaccessible message, got: ${e.message}",
+                e.message!!.contains("not accessible on this platform version") && e.message!!.contains("SSLEngine")
+            )
+        }
+
+        // TLS 1.3 negotiated on SSLSocket without public API
+        val tls13Socket = fakeSslSocket(fakeExtendedSession(emptyList()))
+        WireOcspRegistry.register(tls13Socket, WireOcspCapture().apply { negotiatedTls13 = true })
+        try {
+            tm.checkServerTrusted(arrayOf(leafCert, caCert), "ECDHE_ECDSA", tls13Socket)
+            fail("Expected CertificateException for TLS 1.3 without public API")
+        } catch (e: CertificateException) {
+            assertTrue(
+                "Expected inaccessible TLSv1.3 message, got: ${e.message}",
+                e.message!!.contains("not accessible on this platform version") && e.message!!.contains("TLSv1.3")
             )
         }
     }

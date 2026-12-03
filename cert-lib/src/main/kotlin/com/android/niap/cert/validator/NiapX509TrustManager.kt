@@ -92,7 +92,8 @@ class NiapX509TrustManager(
         }
         if (chain != null) {
             validator.validateCertificate(chain)
-            verifyStapledOcsp(chain, (socket as? SSLSocket)?.handshakeSession)
+            val sslSocket = socket as? SSLSocket
+            verifyStapledOcsp(chain, sslSocket?.handshakeSession, sslSocket)
         }
     }
 
@@ -108,7 +109,7 @@ class NiapX509TrustManager(
         }
         if (chain != null) {
             validator.validateCertificate(chain)
-            verifyStapledOcsp(chain, engine?.handshakeSession)
+            verifyStapledOcsp(chain, engine?.handshakeSession, sslSocket = null)
         }
     }
 
@@ -116,15 +117,43 @@ class NiapX509TrustManager(
         return delegate.acceptedIssuers
     }
 
-    private fun verifyStapledOcsp(chain: Array<out X509Certificate>, session: SSLSession?) {
-        val responses = when (val result = readStatusResponses(session)) {
-            is StapleReadResult.Available -> result.responses
-            is StapleReadResult.Unavailable -> throw CertificateException(result.reason, result.cause)
+    private fun verifyStapledOcsp(
+        chain: Array<out X509Certificate>,
+        session: SSLSession?,
+        sslSocket: SSLSocket?
+    ) {
+        val leafStaple = if (NiapTlsPolicy.isPublicStapleApiAvailable) {
+            val responses = when (val result = readStatusResponses(session)) {
+                is StapleReadResult.Available -> result.responses
+                is StapleReadResult.Unavailable -> throw CertificateException(result.reason, result.cause)
+            }
+            responses.firstOrNull { it.isNotEmpty() }
+                ?: throw CertificateException(
+                    "Revocation status unavailable: server did not staple an OCSP response (OCSP stapling is required)"
+                )
+        } else {
+            if (sslSocket == null) {
+                throw CertificateException(
+                    "Revocation status unavailable: stapled OCSP responses are not accessible on this platform version " +
+                        "for SSLEngine connections"
+                )
+            }
+            val capture = WireOcspRegistry.lookup(sslSocket)
+                ?: throw CertificateException(
+                    "Revocation status unavailable: stapled OCSP responses are not accessible on this platform version " +
+                        "for this connection (untracked SSLSocket)"
+                )
+            if (capture.negotiatedTls13 || session?.protocol.equals("TLSv1.3", ignoreCase = true)) {
+                throw CertificateException(
+                    "Revocation status unavailable: stapled OCSP responses are not accessible on this platform version " +
+                        "for TLSv1.3 connections"
+                )
+            }
+            capture.ocspResponse?.takeIf { it.isNotEmpty() }
+                ?: throw CertificateException(
+                    "Revocation status unavailable: server did not staple an OCSP response (OCSP stapling is required)"
+                )
         }
-        val leafStaple = responses.firstOrNull { it.isNotEmpty() }
-            ?: throw CertificateException(
-                "Revocation status unavailable: server did not staple an OCSP response (OCSP stapling is required)"
-            )
         OcspStapleValidator.verify(
             chain = chain,
             stapledResponse = leafStaple,
