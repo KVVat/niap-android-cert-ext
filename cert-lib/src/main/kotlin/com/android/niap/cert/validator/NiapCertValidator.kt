@@ -131,8 +131,12 @@ class NiapCertValidator(
             // Check field size (P-384 has field size 384)
             val params = pubKey.params
             if (params == null || params.curve.field.fieldSize < 384) {
-                 throw CertificateException("EC key size must be 384 bits or greater")
+                throw CertificateException("EC key size must be 384 bits or greater")
             }
+        } else {
+            throw CertificateException(
+                "Unsupported public key type: ${pubKey.algorithm} (only RSA >= 3072 and EC >= 384 are permitted)"
+            )
         }
     }
 
