@@ -322,28 +322,185 @@ class NiapCertHelper private constructor(
             .connectionSpecs(listOf(connectionSpec))
     }
 
-    private class CombinedTrustManager(
+    internal class CombinedTrustManager(
         private val systemTm: X509TrustManager,
         private val customTm: X509TrustManager
-    ) : X509TrustManager {
-        override fun checkClientTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {
-            try {
-                customTm.checkClientTrusted(chain, authType)
-            } catch (e: java.security.cert.CertificateException) {
-                systemTm.checkClientTrusted(chain, authType)
-            }
+    ) : javax.net.ssl.X509ExtendedTrustManager() {
+
+        override fun checkClientTrusted(
+            chain: Array<out java.security.cert.X509Certificate>?,
+            authType: String?
+        ) {
+            runWithFallback(
+                primary = { customTm.checkClientTrusted(chain, authType) },
+                fallback = { systemTm.checkClientTrusted(chain, authType) }
+            )
         }
 
-        override fun checkServerTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {
-            try {
-                customTm.checkServerTrusted(chain, authType)
-            } catch (e: java.security.cert.CertificateException) {
-                systemTm.checkServerTrusted(chain, authType)
-            }
+        override fun checkClientTrusted(
+            chain: Array<out java.security.cert.X509Certificate>?,
+            authType: String?,
+            socket: java.net.Socket?
+        ) {
+            runWithFallback(
+                primary = { delegateClient(customTm, chain, authType, socket) },
+                fallback = { delegateClient(systemTm, chain, authType, socket) }
+            )
+        }
+
+        override fun checkClientTrusted(
+            chain: Array<out java.security.cert.X509Certificate>?,
+            authType: String?,
+            engine: javax.net.ssl.SSLEngine?
+        ) {
+            runWithFallback(
+                primary = { delegateClient(customTm, chain, authType, engine) },
+                fallback = { delegateClient(systemTm, chain, authType, engine) }
+            )
+        }
+
+        override fun checkServerTrusted(
+            chain: Array<out java.security.cert.X509Certificate>?,
+            authType: String?
+        ) {
+            runWithFallback(
+                primary = { customTm.checkServerTrusted(chain, authType) },
+                fallback = { systemTm.checkServerTrusted(chain, authType) }
+            )
+        }
+
+        override fun checkServerTrusted(
+            chain: Array<out java.security.cert.X509Certificate>?,
+            authType: String?,
+            socket: java.net.Socket?
+        ) {
+            runWithFallback(
+                primary = { delegateServer(customTm, chain, authType, socket) },
+                fallback = { delegateServer(systemTm, chain, authType, socket) }
+            )
+        }
+
+        override fun checkServerTrusted(
+            chain: Array<out java.security.cert.X509Certificate>?,
+            authType: String?,
+            engine: javax.net.ssl.SSLEngine?
+        ) {
+            runWithFallback(
+                primary = { delegateServer(customTm, chain, authType, engine) },
+                fallback = { delegateServer(systemTm, chain, authType, engine) }
+            )
         }
 
         override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> {
             return systemTm.acceptedIssuers + customTm.acceptedIssuers
+        }
+
+        private inline fun runWithFallback(primary: () -> Unit, fallback: () -> Unit) {
+            try {
+                primary()
+            } catch (e: java.security.cert.CertificateException) {
+                if (isTrustAnchorNotFound(e)) {
+                    fallback()
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        private fun delegateClient(
+            tm: X509TrustManager,
+            chain: Array<out java.security.cert.X509Certificate>?,
+            authType: String?,
+            socket: java.net.Socket?
+        ) {
+            if (tm is javax.net.ssl.X509ExtendedTrustManager) {
+                tm.checkClientTrusted(chain, authType, socket)
+            } else {
+                tm.checkClientTrusted(chain, authType)
+            }
+        }
+
+        private fun delegateClient(
+            tm: X509TrustManager,
+            chain: Array<out java.security.cert.X509Certificate>?,
+            authType: String?,
+            engine: javax.net.ssl.SSLEngine?
+        ) {
+            if (tm is javax.net.ssl.X509ExtendedTrustManager) {
+                tm.checkClientTrusted(chain, authType, engine)
+            } else {
+                tm.checkClientTrusted(chain, authType)
+            }
+        }
+
+        private fun delegateServer(
+            tm: X509TrustManager,
+            chain: Array<out java.security.cert.X509Certificate>?,
+            authType: String?,
+            socket: java.net.Socket?
+        ) {
+            if (tm is javax.net.ssl.X509ExtendedTrustManager) {
+                tm.checkServerTrusted(chain, authType, socket)
+            } else {
+                tm.checkServerTrusted(chain, authType)
+            }
+        }
+
+        private fun delegateServer(
+            tm: X509TrustManager,
+            chain: Array<out java.security.cert.X509Certificate>?,
+            authType: String?,
+            engine: javax.net.ssl.SSLEngine?
+        ) {
+            if (tm is javax.net.ssl.X509ExtendedTrustManager) {
+                tm.checkServerTrusted(chain, authType, engine)
+            } else {
+                tm.checkServerTrusted(chain, authType)
+            }
+        }
+
+        companion object {
+            internal fun isTrustAnchorNotFound(error: Throwable): Boolean {
+                var sawAnchorNotFound = false
+                var current: Throwable? = error
+                var depth = 0
+                while (current != null && depth < 16) {
+                    when (current) {
+                        is java.security.cert.CertificateExpiredException,
+                        is java.security.cert.CertificateNotYetValidException,
+                        is java.security.cert.CertificateRevokedException -> return false
+
+                        is java.security.cert.CertPathValidatorException -> {
+                            val reason = current.reason
+                            if (reason == java.security.cert.PKIXReason.NO_TRUST_ANCHOR) {
+                                sawAnchorNotFound = true
+                            } else if (reason != java.security.cert.CertPathValidatorException.BasicReason.UNSPECIFIED) {
+                                return false
+                            }
+                        }
+
+                        is java.security.cert.CertPathBuilderException -> {
+                            sawAnchorNotFound = true
+                        }
+                    }
+
+                    val msg = current.message?.lowercase()
+                    if (msg != null && (
+                            msg.contains("trust anchor for certification path not found") ||
+                                msg.contains("trust anchor not found") ||
+                                msg.contains("unable to find valid certification path") ||
+                                msg.contains("no trust anchor") ||
+                                msg.contains("pkix path building failed")
+                            )
+                    ) {
+                        sawAnchorNotFound = true
+                    }
+
+                    current = current.cause
+                    depth++
+                }
+                return sawAnchorNotFound
+            }
         }
     }
 }

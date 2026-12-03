@@ -25,14 +25,68 @@ import javax.net.ssl.X509TrustManager
 class NiapX509TrustManager(
     private val delegate: X509TrustManager,
     private val validator: NiapCertValidator = NiapCertValidator()
-) : X509TrustManager {
+) : X509ExtendedTrustManager() {
 
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
         delegate.checkClientTrusted(chain, authType)
     }
 
+    override fun checkClientTrusted(
+        chain: Array<out X509Certificate>?,
+        authType: String?,
+        socket: Socket?
+    ) {
+        if (delegate is X509ExtendedTrustManager) {
+            delegate.checkClientTrusted(chain, authType, socket)
+        } else {
+            delegate.checkClientTrusted(chain, authType)
+        }
+    }
+
+    override fun checkClientTrusted(
+        chain: Array<out X509Certificate>?,
+        authType: String?,
+        engine: SSLEngine?
+    ) {
+        if (delegate is X509ExtendedTrustManager) {
+            delegate.checkClientTrusted(chain, authType, engine)
+        } else {
+            delegate.checkClientTrusted(chain, authType)
+        }
+    }
+
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
         delegate.checkServerTrusted(chain, authType)
+        if (chain != null) {
+            validator.validateCertificate(chain)
+        }
+    }
+
+    override fun checkServerTrusted(
+        chain: Array<out X509Certificate>?,
+        authType: String?,
+        socket: Socket?
+    ) {
+        if (delegate is X509ExtendedTrustManager) {
+            delegate.checkServerTrusted(chain, authType, socket)
+        } else {
+            delegate.checkServerTrusted(chain, authType)
+        }
+        if (chain != null) {
+            validator.validateCertificate(chain)
+        }
+    }
+
+    override fun checkServerTrusted(
+        chain: Array<out X509Certificate>?,
+        authType: String?,
+        engine: SSLEngine?
+    ) {
+        if (delegate is X509ExtendedTrustManager) {
+            delegate.checkServerTrusted(chain, authType, engine)
+        } else {
+            delegate.checkServerTrusted(chain, authType)
+        }
         if (chain != null) {
             validator.validateCertificate(chain)
         }
