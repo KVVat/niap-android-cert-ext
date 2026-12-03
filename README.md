@@ -388,6 +388,8 @@ The script invokes Gradle with `-PskipTestbedCopy=true`, runs `:cert-lib:testDeb
 * `MANIFEST.txt` (UTC timestamp, git commit/branch, tool versions, byte sizes)
 * `SHA256SUMS` (SHA-256 digests of all packaged files and `MANIFEST.txt`)
 
+To update the submission copy in `security-certification-resources/niap-cc/niap-android-cert-ext` (a separate repository), follow [docs/SUBMISSION.md](docs/SUBMISSION.md). Always package from this repository and copy the result there; never edit or package inside the copy.
+
 ---
 
 ## 🔬 Mock EST & Testbed Verification
