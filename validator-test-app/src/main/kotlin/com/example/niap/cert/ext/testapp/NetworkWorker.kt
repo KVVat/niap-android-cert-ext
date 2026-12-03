@@ -23,6 +23,7 @@ import androidx.work.Data
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import com.android.niap.cert.validator.NiapCertHelper
+import com.android.niap.cert.validator.NiapTlsPolicy
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.net.URL
@@ -52,9 +53,19 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
         val clientP12B64 = inputData.getString("client_p12_b64")
         val clientP12Pass = inputData.getString("client_p12_pass") ?: DEFAULT_P12_PASSWORD
         val repeat = inputData.getInt("repeat", 1).coerceAtLeast(1)
-        Log.d("NetworkWorker", "Starting request to $urlString using $type (repeat=$repeat)")
+        val forceTls12Wire = inputData.getBoolean("force_tls12_wire", false)
+        Log.d(
+            "NetworkWorker",
+            "Starting request to $urlString using $type (repeat=$repeat, forceTls12Wire=$forceTls12Wire)"
+        )
 
         try {
+            if (forceTls12Wire) {
+                Log.w("NetworkWorker", "TEST MODE: forcing TLS 1.2 wire-capture OCSP path")
+                NiapTlsPolicy.setForceTls12WireCaptureForTesting(applicationContext, true)
+            } else if (NiapTlsPolicy.isForceTls12WireCaptureEnabled) {
+                NiapTlsPolicy.setForceTls12WireCaptureForTesting(applicationContext, false)
+            }
             val helper = NiapCertHelper.getInstance(applicationContext)
             Log.d("NetworkWorker", "Calling validateUrl")
             helper.validateUrl(urlString)
