@@ -155,3 +155,25 @@ When validating Phase 3 and beyond, based on the `niap_poc_proposal_draft.md`, t
 2. **`cert-manager-system`**: Must be explicitly installed as a Privileged System App (located in `/system/priv-app/`).
 3. **`cert-test-app`**: Installed as a standard third-party application.
 All tests must ensure this exact combination is in place.
+
+---
+
+## 12. Lesson Learned: Never Depend on Non-SDK (Hidden) Platform APIs in App-Level Code
+
+**Incident (2026-12, lab resubmission work)**: To read stapled OCSP responses, the app-level library reflected on the *concrete* platform session class (`session.javaClass.getMethod("getStatusResponses")`, which resolves to the hidden `com.android.org.conscrypt.Java7ExtendedSSLSession`). All JVM unit tests passed, but on a stock-policy Android 16 device the call was denied by hidden-API enforcement (`hiddenapi: ... api=blocked ... using reflection: denied`), the exception was swallowed, and every TLS connection failed with a misleading "server did not staple an OCSP response" error. Earlier development devices most likely had hidden-API enforcement relaxed (`hidden_api_policy`), which hides this class of bug (for example, the older `NiapKeyManager` reflection into `android.security.net.config.RemotePrivateKey` can only work in that state). Evaluation labs test on stock-policy devices.
+
+**Rules for code that must run on stock devices (App-Level track: `cert-lib`, `cert-manager`, `validator-test-app`, `cert-test-app`)**:
+1. **Public SDK APIs only.** Do not use `Class.forName("com.android.…")`, `com.android.org.conscrypt.*`, `android.security.net.config.*`, `getDeclaredMethod` / `getDeclaredField` / `setAccessible` against platform classes, or any other non-SDK member.
+2. **If reflection is unavoidable** (e.g. to stay compatible with older API levels), look the member up on the **public declaring type** (e.g. `ExtendedSSLSession::class.java.getMethod("getStatusResponses")`), never on `obj.javaClass` of a platform-provided object.
+3. **Never swallow API-access failures** (`NoSuchMethodException`/`NoSuchMethodError`, `LinkageError`, `SecurityException`, hidden-API denials). Fail closed with a distinct, explicit error message so the real cause is visible.
+4. **Verification devices must use default hidden-API enforcement.** Before any device verification, check:
+   ```bash
+   adb shell settings get global hidden_api_policy            # must print: null
+   adb shell settings get global hidden_api_policy_pre_p_apps # must print: null
+   adb shell settings get global hidden_api_policy_p_apps     # must print: null
+   ```
+   If any of them was relaxed for debugging, restore it with `adb shell settings delete global <key>` before testing. Never relax it on a device used for verification or for producing evidence.
+5. **Scan for hidden-API usage in every device run.** Collect the app's `hiddenapi` log lines (e.g. `adb logcat -d | grep -i hiddenapi | grep -E "com.example.niap|com.android.niap"`). Any `denied` line is a test failure; `Accessing hidden ...` warnings must be removed before submission.
+6. **JVM unit tests are not enough.** They do not enforce hidden-API restrictions or use the platform TLS stack. Any change touching platform TLS/crypto objects (`SSLSession`, `SSLSocket`, `SSLEngine`, JCA providers, KeyStore) is only "done" after it has been verified on a stock-policy device (e.g. with `tools/tls-lab-repro`).
+
+> The OS-Level track (platform patches built into the OS image, and platform-signed privileged code such as `cert-manager-system`) is the only place where platform-private APIs may be used. If shared code (e.g. `cert-lib`) needs a platform-private path for the OS-Level track, isolate it behind an explicit runtime check with a public-API fallback, and verify both on a stock-policy device and on the patched build.
