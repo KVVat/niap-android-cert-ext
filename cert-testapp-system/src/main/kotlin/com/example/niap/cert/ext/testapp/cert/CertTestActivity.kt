@@ -50,7 +50,7 @@ class CertTestActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        certManager = NiapCertManager(applicationContext)
+        certManager = NiapCertManager(applicationContext, NiapCertManager.SYSTEM_SERVICE_PACKAGE)
 
         setContent {
             MaterialTheme {

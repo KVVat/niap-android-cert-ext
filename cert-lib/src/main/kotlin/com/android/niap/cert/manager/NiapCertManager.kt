@@ -46,10 +46,21 @@ import javax.net.ssl.X509TrustManager
  * binds the Service; binding is held for the lifetime of this [NiapCertManager]
  * instance until [close] is called.
  */
-class NiapCertManager(private val context: Context) {
-@Volatile private var service: INiapCertManager? = null
-@Volatile private var latch = CountDownLatch(1)
-@Volatile private var isBinding = false
+class NiapCertManager @JvmOverloads constructor(
+    private val context: Context,
+    private val servicePackage: String = DEFAULT_SERVICE_PACKAGE
+) {
+    companion object {
+        /** Standalone app-level cert-manager service package (default). */
+        const val DEFAULT_SERVICE_PACKAGE = "com.example.niap.cert.ext.manager"
+
+        /** Privileged platform-integrated cert-manager-system daemon package. */
+        const val SYSTEM_SERVICE_PACKAGE = "com.android.niap.cert.service"
+    }
+
+    @Volatile private var service: INiapCertManager? = null
+    @Volatile private var latch = CountDownLatch(1)
+    @Volatile private var isBinding = false
 
 
     /**
@@ -68,7 +79,7 @@ class NiapCertManager(private val context: Context) {
     }
 
     init {
-        if (Security.getProvider("NiapRemoteSigning") == null) {
+        if (Security.getProvider(RemoteSigningProvider.PROVIDER_NAME) == null) {
             Security.insertProviderAt(RemoteSigningProvider(), 1)
         }
     }
@@ -99,9 +110,9 @@ class NiapCertManager(private val context: Context) {
         isBinding = true
         if (latch.count == 0L) latch = CountDownLatch(1)
         val intent = Intent("com.android.niap.cert.service.BIND").apply {
-            setPackage("com.example.niap.cert.ext.manager")
+            setPackage(servicePackage)
         }
-        Log.d("NiapCertManager", "Initiating bindService to com.example.niap.cert.ext.manager")
+        Log.d("NiapCertManager", "Initiating bindService to $servicePackage")
         return context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
     }
 

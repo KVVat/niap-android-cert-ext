@@ -86,8 +86,16 @@ class RemoteSignatureSpi : SignatureSpi() {
  * JCA [Provider] registered once at library init. Handles "NONEwithECDSA"
  * only for [RemotePrivateKey] instances via [Service.supportsParameter];
  * all other keys fall through to the next provider in the chain.
+ *
+ * Uses a distinct provider name ([PROVIDER_NAME]) from the platform patch's
+ * `"NiapRemoteSigning"` provider so both can coexist on a patched OS without
+ * colliding.
  */
-internal class RemoteSigningProvider : Provider("NiapRemoteSigning", 1.0, "") {
+internal class RemoteSigningProvider : Provider(PROVIDER_NAME, 1.0, "") {
+    companion object {
+        const val PROVIDER_NAME = "NiapCertLibRemoteSigning"
+    }
+
     init {
         val svc = object : Service(
             this, "Signature", "NONEwithECDSA",
