@@ -16,7 +16,7 @@ In the evaluated configuration, the following settings are **required**:
 |---|---|---|
 | `<niap-rfc8603-strict-sigalg>` | `true` | Enforces SHA-384/SHA-512 signatures and EC P-384/P-521 or RSA ≥ 3072-bit keys on peer certificates. |
 | `<allowed-cipher-suites>` | Built-in list or a strict subset of `NiapTlsPolicy.APPROVED_SUITES` | Restricts negotiated cipher suites to NIAP-approved suites (see Section 2). Omitting or leaving empty uses the full built-in allowlist. |
-| `<enforce-tls-1-2>` | `false` (default: TLS 1.3 + TLS 1.2) or `true` (TLS 1.2 only) | Enables TLS 1.3 and TLS 1.2 when `false`; pins connections to TLS 1.2 only when `true`. |
+| `<enforce-tls-1-2>` | `false` (default) or `true` (TLS 1.2 only) | On **API 37+**, enables TLS 1.3 and TLS 1.2 when `false`, or pins to TLS 1.2 only when `true`. On **API ≤ 36**, `cert-lib` always runs TLS 1.2 only regardless of this flag (see Section 2.1). |
 | `<require-extended-master-secret>` | `true` | Mandates RFC 7627 Extended Master Secret (EMS) on all TLS 1.2 handshakes (`FCS_TLSC_EXT.1`). |
 | `<enforce-mandatory-extensions>` | `true` | Requires mandatory X.509 extensions (AKID, SKID, KeyUsage) per `FIA_X509_EXT.1.2`. |
 | `<enforce-eku>` | `true` | Requires leaf certificate Extended Key Usage validation. |
@@ -46,19 +46,41 @@ In the evaluated configuration, the following settings are **required**:
 
 ---
 
-## 2. Supported TLS Protocols, Cipher Suites & Platform TLS 1.3 Behavior
+## 2. Supported TLS Protocols, Cipher Suites & Platform-Version-Dependent Behavior
 
-### 2.1 Supported Protocols
-* **Default (`<enforce-tls-1-2>false</enforce-tls-1-2>`)**: **TLS 1.3** (`TLSv1.3`) and **TLS 1.2** (`TLSv1.2`) are enabled. TLS 1.1 and earlier are disabled by the Android platform (`minSdk = 32+`).
-* **TLS 1.2 Pinning (`<enforce-tls-1-2>true</enforce-tls-1-2>`)**: Only **TLS 1.2** (`TLSv1.2`) is enabled; TLS 1.3 is disabled and omitted from `ClientHello`.
+### 2.1 Platform-Version-Dependent Behavior (API ≤ 36 vs. API 37+)
+
+Device verification on stock-policy Android 16 (API 36) proved that on **API 36 and below** there is no public SDK API for applications to read stapled OCSP responses from an `SSLSession`: the concrete Conscrypt session method is a blocked hidden API, and `javax.net.ssl.ExtendedSSLSession.getStatusResponses()` does not exist at runtime (it is public API only starting in **API 37** per the Android SDK API-version metadata).
+
+Because TLS 1.3 encrypts the server `Certificate` and `status_request` extensions, an app-level library cannot read TLS 1.3 staples off the wire without platform API support. In TLS 1.2, by contrast, the server's `CertificateStatus` handshake message is transmitted in plaintext prior to `ChangeCipherSpec`, allowing `cert-lib` to read and validate the stapled OCSP response on `SSLSocket` connections without calling any hidden platform API.
+
+Accordingly, `cert-lib` selects its protocol behavior dynamically based on whether the public `ExtendedSSLSession.getStatusResponses()` API is available at runtime:
+
+| Aspect | Android 16 and below (API ≤ 36) | Android 17 and above (API 37+)* |
+|---|---|---|
+| **Protocols offered** | **TLS 1.2 only**, regardless of `<enforce-tls-1-2>`. TLS 1.3 is not offered. | **TLS 1.2 + TLS 1.3** when `<enforce-tls-1-2>false</enforce-tls-1-2>` (default), or **TLS 1.2 only** when `<enforce-tls-1-2>true</enforce-tls-1-2>`. |
+| **How the OCSP staple is read** | Extracted from the plaintext TLS 1.2 `CertificateStatus` handshake message on the wire (`SSLSocket`). | Read from the session via the public `javax.net.ssl.ExtendedSSLSession.getStatusResponses()` API. |
+| **TLS 1.3-only servers** | **Unreachable** — handshake fails with a `protocol_version` alert because TLS 1.3 is not offered. | **Reachable** (subject to NIAP cipher allowlist and valid stapled OCSP response). |
+| **Cipher suite advertisement** | Only allowlisted TLS 1.2 suites are advertised; TLS 1.3 suites (including `TLS_CHACHA20_POLY1305_SHA256`) are not advertised at all. | When TLS 1.3 is enabled, platform Conscrypt always advertises `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256`; `cert-lib` rejects any non-allowlisted suite selected by the server (see Section 2.4). |
+| **`SSLEngine`-based connections** | **Fail closed** — cannot access staples without the public platform API. | Supported via `ExtendedSSLSession.getStatusResponses()`. |
+| **Revocation enforcement** | OCSP stapling only, hard-fail (no CRL or online OCSP fallback). | OCSP stapling only, hard-fail (no CRL or online OCSP fallback). |
+
+*\*API 37+ behavior still has to be verified on an Android 17 device.*
+
+> **Requirement for TLS 1.3 with Mandatory OCSP Stapling on API ≤ 36:**
+> To enforce mandatory OCSP stapling with **TLS 1.3** on Android 16 (API 36) and below, the **OS-integrated (platform) version** is required, because only platform code has access to the encrypted TLS 1.3 stapled OCSP response inside the TLS stack.
+
+### 2.2 Supported Protocols
+* **API 37+ with `<enforce-tls-1-2>false</enforce-tls-1-2>` (default)**: **TLS 1.3** (`TLSv1.3`) and **TLS 1.2** (`TLSv1.2`) are enabled. TLS 1.1 and earlier are disabled by the Android platform (`minSdk = 32+`).
+* **API ≤ 36 (automatic) or API 37+ with `<enforce-tls-1-2>true</enforce-tls-1-2>`**: Only **TLS 1.2** (`TLSv1.2`) is enabled; TLS 1.3 is disabled and omitted from `ClientHello`.
 * **Extended Master Secret (EMS)**: On every TLS 1.2 handshake (when `<require-extended-master-secret>true</require-extended-master-secret>`), `VerifiableSSLSocketFactory` inspects the `ServerHello` and rejects the connection with a fatal `handshake_failure` alert if the `extended_master_secret` extension (`0x0017`) is absent.
 
-### 2.2 Approved Cipher Suites (`NiapTlsPolicy.APPROVED_SUITES`)
+### 2.3 Approved Cipher Suites (`NiapTlsPolicy.APPROVED_SUITES`)
 
 | Protocol | Cipher Suite Name | IANA Code Point |
 |---|---|---|
-| TLS 1.3 | `TLS_AES_128_GCM_SHA256` | `0x1301` |
-| TLS 1.3 | `TLS_AES_256_GCM_SHA384` | `0x1302` |
+| TLS 1.3 *(API 37+ only)* | `TLS_AES_128_GCM_SHA256` | `0x1301` |
+| TLS 1.3 *(API 37+ only)* | `TLS_AES_256_GCM_SHA384` | `0x1302` |
 | TLS 1.2 | `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` | `0xC02B` |
 | TLS 1.2 | `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` | `0xC02F` |
 | TLS 1.2 | `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` | `0xC02C` |
@@ -66,21 +88,21 @@ In the evaluated configuration, the following settings are **required**:
 
 XML `<allowed-cipher-suites>` may only select a subset of this table.
 
-### 2.3 Platform TLS 1.3 Cipher Suite Advertisement Limitation
-On Android, the platform TLS provider (Conscrypt) hard-codes the set of TLS 1.3 cipher suites advertised in `ClientHello` whenever TLS 1.3 is enabled: it **always** offers `TLS_AES_128_GCM_SHA256` (`0x1301`), `TLS_AES_256_GCM_SHA384` (`0x1302`), and `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), and ignores application calls to `SSLSocket.setEnabledCipherSuites(...)` for TLS 1.3 suites.
+### 2.4 Platform TLS 1.3 Cipher Suite Advertisement Limitation (API 37+)
+On **API 37+** when TLS 1.3 is enabled, the Android platform TLS provider (Conscrypt) hard-codes the set of TLS 1.3 cipher suites advertised in `ClientHello`: it **always** offers `TLS_AES_128_GCM_SHA256` (`0x1301`), `TLS_AES_256_GCM_SHA384` (`0x1302`), and `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), and ignores application calls to `SSLSocket.setEnabledCipherSuites(...)` for TLS 1.3 suites.
 
 To guarantee that no unapproved TLS 1.3 suite can be negotiated:
 1. For **TLS 1.2**, the allowlist is applied directly to the socket and OkHttp `ConnectionSpec`, so only approved TLS 1.2 suites appear in `ClientHello`.
-2. For **TLS 1.3**, `VerifiableSSLSocketFactory` (`ServerHelloValidator`) parses the server's `ServerHello` on the underlying socket stream before application data or handshake completion proceeds. If the server selects any cipher suite outside the configured allowlist (for example, `0x1303` / `TLS_CHACHA20_POLY1305_SHA256`), the library immediately transmits a fatal TLS `handshake_failure` alert (`0x02 0x28`), shuts down output, and throws `SSLHandshakeException`.
-3. Consequently, when TLS 1.3 is enabled, `TLS_CHACHA20_POLY1305_SHA256` may appear in the `ClientHello` cipher list due to platform Conscrypt behavior, **but it is never negotiated**.
-4. Deployments that require `TLS_CHACHA20_POLY1305_SHA256` not to appear even in `ClientHello` must set `<enforce-tls-1-2>true</enforce-tls-1-2>` to pin connections to TLS 1.2.
+2. For **TLS 1.3** (API 37+), `VerifiableSSLSocketFactory` (`ServerHelloValidator`) parses the server's `ServerHello` on the underlying socket stream before application data or handshake completion proceeds. If the server selects any cipher suite outside the configured allowlist (for example, `0x1303` / `TLS_CHACHA20_POLY1305_SHA256`), the library immediately transmits a fatal TLS `handshake_failure` alert (`0x02 0x28`), shuts down output, and throws `SSLHandshakeException`.
+3. Consequently, on API 37+ when TLS 1.3 is enabled, `TLS_CHACHA20_POLY1305_SHA256` may appear in the `ClientHello` cipher list due to platform Conscrypt behavior, **but it is never negotiated**.
+4. On **API ≤ 36** (where TLS 1.3 is not offered), or on **API 37+** with `<enforce-tls-1-2>true</enforce-tls-1-2>`, no TLS 1.3 cipher suites appear in `ClientHello` at all.
 
 ---
 
 ## 3. Certificate Revocation Behavior (OCSP Stapling Only)
 
 * **Offline Stapled OCSP Only**: `cert-lib` validates revocation exclusively via **TLS OCSP stapling** (RFC 6066 `status_request`). It performs **no CRL downloading or checking**, **no online OCSP HTTP queries**, and **no outbound network access** during revocation checking (`PKIXRevocationChecker` configured with `ONLY_END_ENTITY` and `NO_FALLBACK`).
-* **Hard-Fail Enforcement (No Override)**: During every full server handshake, `NiapX509TrustManager` extracts the stapled OCSP response from the `SSLSession` (`getStatusResponses`) and validates it via `OcspStapleValidator`. Connections are **unconditionally rejected** if the staple is:
+* **Hard-Fail Enforcement (No Override)**: During every full server handshake, `NiapX509TrustManager` obtains the stapled OCSP response — via the plaintext TLS 1.2 `CertificateStatus` handshake message on **API ≤ 36** (`SSLSocket`), or via `ExtendedSSLSession.getStatusResponses()` on **API 37+** — and validates it with `OcspStapleValidator`. (`SSLEngine`-based connections fail closed when the public platform API is unavailable.) Connections are **unconditionally rejected** if the staple is:
   * Missing or empty
   * Revoked (`REVOKED`) or `UNKNOWN`
   * Stale/expired or not yet valid (`thisUpdate` / `nextUpdate`)
@@ -146,7 +168,7 @@ Alternatively, pass `certManager.getKeyManager("client_alias")` into `NiapCertHe
 
 ## 5. Session Resumption Behavior
 
-* **Mechanism**: Session resumption is performed by the Android platform TLS stack — **TLS 1.2 session tickets / session IDs** and **TLS 1.3 pre-shared keys (`NewSessionTicket` / `pre_shared_key`)**.
+* **Mechanism**: Session resumption is performed by the Android platform TLS stack — **TLS 1.2 session tickets / session IDs** (all supported API levels) and **TLS 1.3 pre-shared keys (`NewSessionTicket` / `pre_shared_key`)** on API 37+ when TLS 1.3 is enabled.
 * **Caching Scope**: `NiapCertHelper` caches one `SSLContext` (and its `NiapX509TrustManager` and `VerifiableSSLSocketFactory`) per unique tuple:
   `(TrustAnchorOptions, SHA-256(anchor certificates), keyManager identity, requireExtendedMasterSecret)`.
 * **Requirements for Resumption**:
@@ -164,8 +186,10 @@ All TLS handshake and certificate/OCSP failures surface to callers as `javax.net
 
 | Failure Condition | Representative Exception Message | Remediation |
 |---|---|---|
-| Server selected unapproved cipher suite (e.g. TLS 1.3 ChaCha20) | `javax.net.ssl.SSLHandshakeException: Server selected cipher suite 0x1303 (TLS_CHACHA20_POLY1305_SHA256), which is not in the NIAP allowlist` | Configure server to select an approved suite from `NiapTlsPolicy.APPROVED_SUITES`. |
-| TLS 1.2 server omitted Extended Master Secret | `javax.net.ssl.SSLHandshakeException: TLS ServerHello (0x303) omitted mandatory extended_master_secret (EMS) extension` | Enable RFC 7627 Extended Master Secret on the TLS 1.2 server, or negotiate TLS 1.3. |
+| TLS 1.3-only server contacted from Android 16 or below (API ≤ 36) | `javax.net.ssl.SSLHandshakeException: ... TLSV1_ALERT_PROTOCOL_VERSION` | Expected on API ≤ 36 because `cert-lib` offers TLS 1.2 only when `ExtendedSSLSession.getStatusResponses()` is unavailable. Enable TLS 1.2 (with an approved cipher suite, EMS, and OCSP stapling) on the server, run on API 37+, or deploy the OS-integrated platform version. |
+| Platform OCSP staple API unavailable (e.g., `SSLEngine` on API ≤ 36) | `Revocation status unavailable: platform API (ExtendedSSLSession.getStatusResponses) unavailable` | Expected fail-closed rejection when the public API is absent and wire-level TLS 1.2 `CertificateStatus` capture is not available (`SSLEngine`). Use `SSLSocket`-based stacks (`HttpsURLConnection` / `OkHttp` via `NiapCertHelper`), run on API 37+, or deploy the OS-integrated platform version. |
+| Server selected unapproved cipher suite (API 37+ TLS 1.3, e.g. ChaCha20) | `javax.net.ssl.SSLHandshakeException: Server selected cipher suite 0x1303 (TLS_CHACHA20_POLY1305_SHA256), which is not in the NIAP allowlist` | Configure server to select an approved suite from `NiapTlsPolicy.APPROVED_SUITES`. |
+| TLS 1.2 server omitted Extended Master Secret | `javax.net.ssl.SSLHandshakeException: TLS ServerHello (0x303) omitted mandatory extended_master_secret (EMS) extension` | Enable RFC 7627 Extended Master Secret on the TLS 1.2 server (or negotiate TLS 1.3 on API 37+). |
 | Server did not staple an OCSP response | `Revocation status unavailable: server did not staple an OCSP response (OCSP stapling is required)` | Enable OCSP stapling (RFC 6066) on the server using a CA that supports OCSP. |
 | Stapled OCSP response reports revoked certificate | `Stapled OCSP verification failed (REVOKED): ...` | Expected rejection for revoked certificates; replace the server certificate. |
 | Stapled OCSP response expired, corrupt, or untrusted signer | `Stapled OCSP verification failed (UNDETERMINED_REVOCATION_STATUS): ...` or `Malformed DER in stapled OCSP response: ...` | Refresh the server's OCSP staple and verify responder certificate chain/delegation. |
@@ -196,7 +220,11 @@ Run all test cases across both `HttpsURLConnection` (`http`) and `OkHttp` (`okht
 ```bash
 ./tools/tls-lab-repro/run_matrix.sh
 ```
-The harness validates every `(case, type)` pair against `tools/tls-lab-repro/expected_fixed.tsv` and writes `tools/tls-lab-repro/out/matrix_report.md` along with full OpenSSL `-trace` logs and PID-scoped device `logcat` captures under `tools/tls-lab-repro/out/logs/`.
+The harness queries `adb shell getprop ro.build.version.sdk` on the connected device and automatically selects the matching expected profile:
+* **API ≤ 36**: `tools/tls-lab-repro/expected_fixed_api36.tsv` (TLS-1.2-only profile; `baseline-good-staple` negotiates TLS 1.2, `tls13-chacha-only` and `tls13-aes128-only` fail with `protocol_version`, `resumption-repeat` resumes TLS 1.2).
+* **API 37+**: `tools/tls-lab-repro/expected_fixed.tsv` (TLS 1.2 + TLS 1.3 profile).
+
+Override the profile explicitly with `EXPECTED=api36`, `EXPECTED=api37`, or `EXPECTED=/path/to/table.tsv` (`EXPECTED_FILE=` is also accepted). The harness records the detected device API level and expected profile used in `tools/tls-lab-repro/out/matrix_report.md`, along with full OpenSSL `-trace` logs and PID-scoped device `logcat` captures under `tools/tls-lab-repro/out/logs/`.
 
 ### 7.3 Manual Single-Case & Direct `adb` Testing
 To exercise individual scenarios directly via `validator-test-app`:
