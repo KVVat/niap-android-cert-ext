@@ -172,14 +172,23 @@ object ValidatorTestConfig {
         protocol: String,
         cipher: String,
         sessionIdHex: String,
-        resumed: Boolean
+        resumption: ResumptionResult
     ): String {
         val sid = sessionIdHex.ifEmpty { "(none)" }
+        val resumedDisplay = when (resumption.status) {
+            ResumptionStatus.RESUMED -> when (resumption.method) {
+                ResumptionMethod.PSK -> "true (TLS 1.3 PSK)"
+                ResumptionMethod.SESSION_ID -> "true (TLS 1.2 session ID)"
+                else -> "true"
+            }
+            ResumptionStatus.NOT_RESUMED -> "false"
+            ResumptionStatus.UNKNOWN -> "unknown"
+        }
         return "[$index/$total] HTTP $responseCode\n" +
             "  protocol=$protocol\n" +
             "  cipher=$cipher\n" +
             "  sessionId=$sid\n" +
-            "  resumed=$resumed"
+            "  resumed=$resumedDisplay"
     }
 
     fun formatExceptionMessage(error: Throwable): String {

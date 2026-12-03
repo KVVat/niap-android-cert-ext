@@ -164,11 +164,22 @@ class MainActivity : AppCompatActivity() {
             .observe(this) { workInfo ->
                 if (workInfo != null && workInfo.state.isFinished) {
                     val status = workInfo.state.name
+                    val results = workInfo.outputData.getStringArray(ValidatorTestConfig.KEY_RESULTS)
                     val error = workInfo.outputData.getString(ValidatorTestConfig.KEY_ERROR)
-                    textView.text = if (error != null) {
-                        "Build: $buildId$modeBanner\nResult: $status\nError: $error"
-                    } else {
-                        "Build: $buildId$modeBanner\nResult: $status"
+                    textView.text = buildString {
+                        append("Build: ")
+                        append(buildId)
+                        append(modeBanner)
+                        append("\nResult: ")
+                        append(status)
+                        if (!results.isNullOrEmpty()) {
+                            append("\n\n")
+                            append(results.joinToString("\n\n"))
+                        }
+                        if (error != null) {
+                            append("\n\nError: ")
+                            append(error)
+                        }
                     }
                 }
             }
