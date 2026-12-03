@@ -16,7 +16,11 @@
 
 package com.android.niap.cert.validator
 
+import android.os.Build
+import android.util.Log
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.ExtendedSSLSession
 
 /**
  * Single source of truth for the NIAP TLS protocol and cipher suite policy.
@@ -29,6 +33,52 @@ import java.util.Locale
  * non-approved cipher suite names are rejected when loading configuration.
  */
 object NiapTlsPolicy {
+
+    private const val TAG = "NiapTlsPolicy"
+
+    @Volatile
+    internal var overridePublicStapleApiAvailable: Boolean? = null
+
+    private val tls12FallbackWarningLogged = AtomicBoolean(false)
+
+    private val detectedPublicStapleApi: Boolean by lazy {
+        val available = try {
+            ExtendedSSLSession::class.java.getMethod("getStatusResponses")
+            true
+        } catch (_: NoSuchMethodException) {
+            false
+        } catch (_: LinkageError) {
+            false
+        }
+        runCatching {
+            val sdkInt = try {
+                Build.VERSION.SDK_INT
+            } catch (_: Throwable) {
+                -1
+            }
+            Log.i(
+                TAG,
+                "Platform OCSP staple capability: ExtendedSSLSession.getStatusResponses() " +
+                    "available=$available (SDK_INT=$sdkInt)"
+            )
+        }
+        available
+    }
+
+    /**
+     * Whether the platform exposes the public [ExtendedSSLSession.getStatusResponses] API
+     * (Android API 37+ / JDK 9+). Computed once per process; injectable for unit tests.
+     */
+    val isPublicStapleApiAvailable: Boolean
+        get() = overridePublicStapleApiAvailable ?: detectedPublicStapleApi
+
+    /**
+     * Resets test-only overrides and one-time warning state.
+     */
+    internal fun resetCapabilityStateForTesting() {
+        overridePublicStapleApiAvailable = null
+        tls12FallbackWarningLogged.set(false)
+    }
 
     data class CipherSuite(
         val name: String,
@@ -76,8 +126,42 @@ object NiapTlsPolicy {
 
     val DEFAULT_PROTOCOLS: Array<String> = arrayOf("TLSv1.3", "TLSv1.2")
 
-    fun allowedProtocols(enforceTls12: Boolean): Array<String> =
-        if (enforceTls12) arrayOf("TLSv1.2") else arrayOf("TLSv1.3", "TLSv1.2")
+    /**
+     * Returns whether connections must be pinned to TLS 1.2 only.
+     *
+     * When [publicStapleApiAvailable] is false (Android API <= 36), TLS 1.3 stapled OCSP
+     * responses are encrypted and inaccessible to apps via public APIs, so TLS 1.2 is
+     * enforced unconditionally (with wire-level `CertificateStatus` capture).
+     */
+    fun effectiveEnforceTls12(
+        enforceTls12: Boolean,
+        publicStapleApiAvailable: Boolean = isPublicStapleApiAvailable
+    ): Boolean {
+        if (!publicStapleApiAvailable) {
+            if (!enforceTls12 && tls12FallbackWarningLogged.compareAndSet(false, true)) {
+                runCatching {
+                    Log.w(
+                        TAG,
+                        "Pinning TLS to TLSv1.2 only: TLS 1.3 stapled OCSP responses are not " +
+                            "accessible to apps through a public API before API 37. " +
+                            "Using TLS 1.2 plaintext CertificateStatus wire capture."
+                    )
+                }
+            }
+            return true
+        }
+        return enforceTls12
+    }
+
+    fun allowedProtocols(
+        enforceTls12: Boolean,
+        publicStapleApiAvailable: Boolean = isPublicStapleApiAvailable
+    ): Array<String> =
+        if (effectiveEnforceTls12(enforceTls12, publicStapleApiAvailable)) {
+            arrayOf("TLSv1.2")
+        } else {
+            arrayOf("TLSv1.3", "TLSv1.2")
+        }
 
     /**
      * Validates and resolves configured `<allowed-cipher-suites>` entries against [APPROVED_SUITES].
@@ -108,9 +192,11 @@ object NiapTlsPolicy {
 
     fun suiteNamesForPolicy(
         suites: List<CipherSuite>,
-        enforceTls12: Boolean
+        enforceTls12: Boolean,
+        publicStapleApiAvailable: Boolean = isPublicStapleApiAvailable
     ): Array<String> {
-        val filtered = if (enforceTls12) suites.filter { !it.isTls13 } else suites
+        val tls12Only = effectiveEnforceTls12(enforceTls12, publicStapleApiAvailable)
+        val filtered = if (tls12Only) suites.filter { !it.isTls13 } else suites
         return filtered.map { it.name }.toTypedArray()
     }
 

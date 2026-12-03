@@ -309,9 +309,10 @@ class NiapCertHelper private constructor(
             requireEms = effectiveRequireEms
         )
         return stackCache.computeIfAbsent(key) {
+            val effectiveTls12 = NiapTlsPolicy.effectiveEnforceTls12(enforceTls12)
             val baseTm = createTrustManager(effectiveOptions, parsedAnchors)
             val niapTrustManager = NiapX509TrustManager(baseTm, validator)
-            val sslContext = if (enforceTls12) {
+            val sslContext = if (effectiveTls12) {
                 SSLContext.getInstance("TLSv1.2")
             } else {
                 SSLContext.getInstance("TLS")
@@ -319,8 +320,8 @@ class NiapCertHelper private constructor(
             val kms = keyManager?.let { arrayOf<javax.net.ssl.KeyManager>(it) }
             sslContext.init(kms, arrayOf(niapTrustManager), null)
 
-            val suiteNames = NiapTlsPolicy.suiteNamesForPolicy(allowedCipherSuites, enforceTls12)
-            val protocols = NiapTlsPolicy.allowedProtocols(enforceTls12)
+            val suiteNames = NiapTlsPolicy.suiteNamesForPolicy(allowedCipherSuites, effectiveTls12)
+            val protocols = NiapTlsPolicy.allowedProtocols(effectiveTls12)
             val wrappedFactory = VerifiableSSLSocketFactory(
                 delegate = sslContext.socketFactory,
                 allowedCipherSuites = suiteNames,
@@ -410,9 +411,10 @@ class NiapCertHelper private constructor(
         configureOkHttp(builder, getOrCreateTlsStack(options, trustAnchors, keyManager))
 
     internal fun configureOkHttp(builder: OkHttpClient.Builder, stack: TlsStack): OkHttpClient.Builder {
-        val suiteNames = NiapTlsPolicy.suiteNamesForPolicy(allowedCipherSuites, enforceTls12)
+        val effectiveTls12 = NiapTlsPolicy.effectiveEnforceTls12(enforceTls12)
+        val suiteNames = NiapTlsPolicy.suiteNamesForPolicy(allowedCipherSuites, effectiveTls12)
         val connectionSpecBuilder = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
-        if (enforceTls12) {
+        if (effectiveTls12) {
             connectionSpecBuilder.tlsVersions(TlsVersion.TLS_1_2)
         } else {
             connectionSpecBuilder.tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
