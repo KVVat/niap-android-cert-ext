@@ -104,3 +104,11 @@ For testing security certificate acquisitions (EST protocol) and client-side mut
 6. **JVM unit tests are not enough.** They do not enforce hidden-API restrictions or use the platform TLS stack. Any change touching platform TLS/crypto objects (`SSLSession`, `SSLSocket`, `SSLEngine`, JCA providers, KeyStore) is only "done" after it has been verified on a stock-policy device (e.g. with `tools/tls-lab-repro`).
 
 > Platform-private APIs are only acceptable in code that ships inside the platform image itself (platform builds / platform-signed privileged components), never in this app-level library or its apps.
+
+**Hidden-API guard**: Two automated checks enforce these rules across the four app-level modules (`cert-lib`, `cert-manager`, `validator-test-app`, `cert-test-app`). Run the static source scanner with `tools/check-no-hidden-api.sh` (per-line exemptions require `// hidden-api-check: allow <reason>` and are printed in the report), and run Android Lint with `PrivateApi`/`DiscouragedPrivateApi`/`SoonBlockedPrivateApi`/`BlockedPrivateApi` set to errors via:
+```bash
+./gradlew --console=plain -PskipTestbedCopy=true \
+  :cert-lib:lintDebug :validator-test-app:lintStrictDebug \
+  :cert-manager:lintDebug :cert-test-app:lintDebug
+```
+`tools/package-submission.sh` runs both guards automatically and aborts before building artifacts if either fails.

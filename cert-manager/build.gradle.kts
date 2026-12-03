@@ -44,6 +44,15 @@ android {
     buildFeatures {
         compose = true
     }
+    lint {
+        error += setOf(
+            "PrivateApi",
+            "DiscouragedPrivateApi",
+            "SoonBlockedPrivateApi",
+            "BlockedPrivateApi"
+        )
+        abortOnError = true
+    }
 }
 
 dependencies {

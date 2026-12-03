@@ -75,7 +75,18 @@ if [[ -n "$GIT_STATUS" ]]; then
     TREE_STATE="dirty (--allow-dirty)"
 fi
 
-# 2. Resolve output directory
+# 2. Run non-SDK (hidden) platform API guards before building artifacts
+echo "==> Running static hidden-API check..."
+"${SCRIPT_DIR}/check-no-hidden-api.sh"
+
+echo "==> Running Android Lint hidden-API guard (-PskipTestbedCopy=true)..."
+./gradlew --console=plain -PskipTestbedCopy=true \
+    :cert-lib:lintDebug \
+    :validator-test-app:lintStrictDebug \
+    :cert-manager:lintDebug \
+    :cert-test-app:lintDebug
+
+# 3. Resolve output directory
 DATE_STAMP="$(date +%Y%m%d)"
 if [[ -z "$OUT_DIR_ARG" ]]; then
     OUT_DIR="${REPO_ROOT}/dist/${DATE_STAMP}"
@@ -89,7 +100,7 @@ mkdir -p "$OUT_DIR"
 
 echo "==> Packaging NIAP app-level submission into: ${OUT_DIR}"
 
-# 3. Build artifacts and run cert-lib unit tests without copying APKs to testbed-core
+# 4. Build artifacts and run cert-lib unit tests without copying APKs to testbed-core
 echo "==> Running Gradle build & unit tests (-PskipTestbedCopy=true)..."
 ./gradlew --console=plain -PskipTestbedCopy=true \
     :cert-lib:testDebugUnitTest \
