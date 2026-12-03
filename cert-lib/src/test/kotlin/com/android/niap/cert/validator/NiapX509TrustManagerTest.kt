@@ -151,6 +151,39 @@ class NiapX509TrustManagerTest {
     }
 
     @Test
+    fun niapTrustManager_twoArgCheckServerTrustedFailsClosed() {
+        val delegate = RecordingExtendedTrustManager()
+        val tm = NiapX509TrustManager(delegate, NiapCertValidator())
+
+        try {
+            tm.checkServerTrusted(null, "ECDHE_ECDSA")
+            fail("Expected session-less checkServerTrusted to fail closed")
+        } catch (e: CertificateException) {
+            assertEquals(
+                "Revocation status unavailable: no TLS session available to verify the stapled OCSP response " +
+                    "(use a session-aware X509ExtendedTrustManager call)",
+                e.message
+            )
+        }
+        assertEquals(listOf("server-2arg"), delegate.calls)
+    }
+
+    @Test
+    fun niapTrustManager_twoArgCheckServerTrustedPropagatesDelegateFailure() {
+        val expected = CertificateExpiredException("Certificate expired")
+        val delegate = RecordingExtendedTrustManager(onServer = { throw expected })
+        val tm = NiapX509TrustManager(delegate, NiapCertValidator())
+
+        try {
+            tm.checkServerTrusted(null, "ECDHE_ECDSA")
+            fail("Expected delegate failure to propagate")
+        } catch (e: CertificateException) {
+            assertSame(expected, e)
+        }
+        assertEquals(listOf("server-2arg"), delegate.calls)
+    }
+
+    @Test
     fun combinedTrustManager_fallsBackToSystemOnConscryptTrustAnchorNotFound() {
         val custom = RecordingExtendedTrustManager(
             onServer = {

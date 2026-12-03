@@ -71,6 +71,10 @@ class NiapX509TrustManager(
         if (chain != null) {
             validator.validateCertificate(chain)
         }
+        throw CertificateException(
+            "Revocation status unavailable: no TLS session available to verify the stapled OCSP response " +
+                "(use a session-aware X509ExtendedTrustManager call)"
+        )
     }
 
     override fun checkServerTrusted(
