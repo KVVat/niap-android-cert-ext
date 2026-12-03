@@ -17,11 +17,22 @@
 package com.android.niap.cert.validator
 
 import java.net.Socket
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLSession
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509ExtendedTrustManager
 import javax.net.ssl.X509TrustManager
 
+/**
+ * Session-aware [X509ExtendedTrustManager] that delegates chain building/verification to [delegate],
+ * applies [NiapCertValidator] checks, and enforces hard-fail offline OCSP stapling verification
+ * (RFC 6066 / FIA_X509_EXT.1.1) on server handshakes.
+ *
+ * Note on TLS session resumption: resumed TLS sessions do not re-invoke [checkServerTrusted],
+ * so certificate and stapled OCSP revocation checks run only on full handshakes.
+ */
 class NiapX509TrustManager(
     private val delegate: X509TrustManager,
     private val validator: NiapCertValidator = NiapCertValidator()
@@ -74,6 +85,7 @@ class NiapX509TrustManager(
         }
         if (chain != null) {
             validator.validateCertificate(chain)
+            verifyStapledOcsp(chain, (socket as? SSLSocket)?.handshakeSession)
         }
     }
 
@@ -89,10 +101,37 @@ class NiapX509TrustManager(
         }
         if (chain != null) {
             validator.validateCertificate(chain)
+            verifyStapledOcsp(chain, engine?.handshakeSession)
         }
     }
 
     override fun getAcceptedIssuers(): Array<X509Certificate> {
         return delegate.acceptedIssuers
+    }
+
+    private fun verifyStapledOcsp(chain: Array<out X509Certificate>, session: SSLSession?) {
+        val responses = extractStatusResponses(session)
+        val leafStaple = responses.firstOrNull { it.isNotEmpty() }
+            ?: throw CertificateException(
+                "Revocation status unavailable: server did not staple an OCSP response (OCSP stapling is required)"
+            )
+        OcspStapleValidator.verify(
+            chain = chain,
+            stapledResponse = leafStaple,
+            acceptedIssuers = delegate.acceptedIssuers
+        )
+    }
+
+    companion object {
+        internal fun extractStatusResponses(session: SSLSession?): List<ByteArray> {
+            if (session == null) return emptyList()
+            return try {
+                val method = session.javaClass.getMethod("getStatusResponses")
+                val raw = method.invoke(session) as? List<*> ?: return emptyList()
+                raw.mapNotNull { it as? ByteArray }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
     }
 }
