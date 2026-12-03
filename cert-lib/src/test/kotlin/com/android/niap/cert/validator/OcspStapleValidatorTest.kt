@@ -256,4 +256,113 @@ class OcspStapleValidatorTest {
             )
         }
     }
+
+    class FakeNonExtendedSession(private val responses: List<ByteArray>) : SSLSession {
+        @Suppress("unused")
+        fun getStatusResponses(): List<ByteArray> = responses
+        override fun getId(): ByteArray = ByteArray(0)
+        override fun getSessionContext(): SSLSessionContext? = null
+        override fun getCreationTime(): Long = 0L
+        override fun getLastAccessedTime(): Long = 0L
+        override fun invalidate() = Unit
+        override fun isValid(): Boolean = true
+        override fun putValue(name: String?, value: Any?) = Unit
+        override fun getValue(name: String?): Any? = null
+        override fun removeValue(name: String?) = Unit
+        override fun getValueNames(): Array<String> = emptyArray()
+        override fun getPeerCertificates(): Array<Certificate> = emptyArray()
+        override fun getLocalCertificates(): Array<Certificate>? = null
+        @Deprecated("Deprecated in Java")
+        override fun getPeerCertificateChain(): Array<javax.security.cert.X509Certificate> = emptyArray()
+        override fun getPeerPrincipal(): Principal? = null
+        override fun getLocalPrincipal(): Principal? = null
+        override fun getCipherSuite(): String = "TLS_AES_256_GCM_SHA384"
+        override fun getProtocol(): String = "TLSv1.3"
+        override fun getPeerHost(): String = "localhost"
+        override fun getPeerPort(): Int = 443
+        override fun getPacketBufferSize(): Int = 16384
+        override fun getApplicationBufferSize(): Int = 16384
+    }
+
+    class ThrowingExtendedSession(private val error: Throwable) : ExtendedSSLSession() {
+        override fun getLocalSupportedSignatureAlgorithms(): Array<String> = emptyArray()
+        override fun getPeerSupportedSignatureAlgorithms(): Array<String> = emptyArray()
+        fun getStatusResponses(): List<ByteArray> = throw error
+        override fun getId(): ByteArray = ByteArray(0)
+        override fun getSessionContext(): SSLSessionContext? = null
+        override fun getCreationTime(): Long = 0L
+        override fun getLastAccessedTime(): Long = 0L
+        override fun invalidate() = Unit
+        override fun isValid(): Boolean = true
+        override fun putValue(name: String?, value: Any?) = Unit
+        override fun getValue(name: String?): Any? = null
+        override fun removeValue(name: String?) = Unit
+        override fun getValueNames(): Array<String> = emptyArray()
+        override fun getPeerCertificates(): Array<Certificate> = emptyArray()
+        override fun getLocalCertificates(): Array<Certificate>? = null
+        @Deprecated("Deprecated in Java")
+        override fun getPeerCertificateChain(): Array<javax.security.cert.X509Certificate> = emptyArray()
+        override fun getPeerPrincipal(): Principal? = null
+        override fun getLocalPrincipal(): Principal? = null
+        override fun getCipherSuite(): String = "TLS_AES_256_GCM_SHA384"
+        override fun getProtocol(): String = "TLSv1.3"
+        override fun getPeerHost(): String = "localhost"
+        override fun getPeerPort(): Int = 443
+        override fun getPacketBufferSize(): Int = 16384
+        override fun getApplicationBufferSize(): Int = 16384
+    }
+
+    @Test
+    fun nonExtendedSessionWithConcreteMethod_isNotReflectedAndFailsWithApiUnavailable() {
+        val good = loadResource("good.der")
+        val tm = NiapX509TrustManager(fakeTrustManager(), NiapCertValidator())
+        val concreteOnlySession = FakeNonExtendedSession(listOf(good))
+
+        try {
+            tm.checkServerTrusted(arrayOf(leafCert, caCert), "ECDHE_ECDSA", fakeSslSocket(concreteOnlySession))
+            fail("Expected CertificateException when session is not an ExtendedSSLSession")
+        } catch (e: CertificateException) {
+            assertTrue(
+                "Expected platform API unavailable message, got: ${e.message}",
+                e.message!!.contains("platform API unavailable")
+            )
+            assertTrue(
+                "Must not report misleading 'server did not staple' message: ${e.message}",
+                !e.message!!.contains("server did not staple")
+            )
+        }
+    }
+
+    @Test
+    fun extendedSessionThrowingError_failsWithApiUnavailableAndPreservesCause() {
+        val rootCause = UnsupportedOperationException("statusResponses not supported")
+        val tm = NiapX509TrustManager(fakeTrustManager(), NiapCertValidator())
+        val session = ThrowingExtendedSession(rootCause)
+
+        try {
+            tm.checkServerTrusted(arrayOf(leafCert, caCert), "ECDHE_ECDSA", fakeSslSocket(session))
+            fail("Expected CertificateException when getStatusResponses() throws")
+        } catch (e: CertificateException) {
+            assertTrue(
+                "Expected platform API unavailable message, got: ${e.message}",
+                e.message!!.contains("platform API unavailable")
+            )
+            assertEquals(rootCause, e.cause)
+        }
+    }
+
+    @Test
+    fun nullHandshakeSession_failsWithApiUnavailable() {
+        val tm = NiapX509TrustManager(fakeTrustManager(), NiapCertValidator())
+
+        try {
+            tm.checkServerTrusted(arrayOf(leafCert, caCert), "ECDHE_ECDSA", fakeSslSocket(null))
+            fail("Expected CertificateException when handshakeSession is null")
+        } catch (e: CertificateException) {
+            assertTrue(
+                "Expected platform API unavailable message, got: ${e.message}",
+                e.message!!.contains("platform API unavailable")
+            )
+        }
+    }
 }

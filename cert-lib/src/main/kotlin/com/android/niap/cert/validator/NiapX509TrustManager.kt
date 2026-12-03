@@ -16,9 +16,12 @@
 
 package com.android.niap.cert.validator
 
+import android.util.Log
+import java.lang.reflect.InvocationTargetException
 import java.net.Socket
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import javax.net.ssl.ExtendedSSLSession
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLSession
 import javax.net.ssl.SSLSocket
@@ -114,7 +117,10 @@ class NiapX509TrustManager(
     }
 
     private fun verifyStapledOcsp(chain: Array<out X509Certificate>, session: SSLSession?) {
-        val responses = extractStatusResponses(session)
+        val responses = when (val result = readStatusResponses(session)) {
+            is StapleReadResult.Available -> result.responses
+            is StapleReadResult.Unavailable -> throw CertificateException(result.reason, result.cause)
+        }
         val leafStaple = responses.firstOrNull { it.isNotEmpty() }
             ?: throw CertificateException(
                 "Revocation status unavailable: server did not staple an OCSP response (OCSP stapling is required)"
@@ -126,16 +132,71 @@ class NiapX509TrustManager(
         )
     }
 
+    internal sealed interface StapleReadResult {
+        data class Available(val responses: List<ByteArray>) : StapleReadResult
+        data class Unavailable(val reason: String, val cause: Throwable? = null) : StapleReadResult
+    }
+
     companion object {
-        internal fun extractStatusResponses(session: SSLSession?): List<ByteArray> {
-            if (session == null) return emptyList()
-            return try {
-                val method = session.javaClass.getMethod("getStatusResponses")
-                val raw = method.invoke(session) as? List<*> ?: return emptyList()
-                raw.mapNotNull { it as? ByteArray }
-            } catch (_: Exception) {
-                emptyList()
+        private const val TAG = "NiapX509TrustManager"
+
+        internal fun readStatusResponses(session: SSLSession?): StapleReadResult {
+            if (session == null) {
+                return StapleReadResult.Unavailable(
+                    "Revocation status unavailable: unable to read the stapled OCSP response from the TLS session " +
+                        "(platform API unavailable: no handshake session)"
+                )
             }
+            if (session !is ExtendedSSLSession) {
+                runCatching {
+                    Log.e(
+                        TAG,
+                        "Handshake session ${session.javaClass.name} does not extend ExtendedSSLSession; " +
+                            "cannot read stapled OCSP responses"
+                    )
+                }
+                return StapleReadResult.Unavailable(
+                    "Revocation status unavailable: unable to read the stapled OCSP response from the TLS session " +
+                        "(platform API unavailable)"
+                )
+            }
+            return try {
+                StapleReadResult.Available(readViaPublicApi(session))
+            } catch (e: InvocationTargetException) {
+                val target = e.targetException ?: e
+                runCatching {
+                    Log.e(TAG, "ExtendedSSLSession.getStatusResponses() threw an error", target)
+                }
+                StapleReadResult.Unavailable(
+                    "Revocation status unavailable: unable to read the stapled OCSP response from the TLS session " +
+                        "(platform API unavailable)",
+                    target
+                )
+            } catch (e: LinkageError) {
+                runCatching {
+                    Log.e(TAG, "Failed to read stapled OCSP responses from ExtendedSSLSession.getStatusResponses()", e)
+                }
+                StapleReadResult.Unavailable(
+                    "Revocation status unavailable: unable to read the stapled OCSP response from the TLS session " +
+                        "(platform API unavailable)",
+                    e
+                )
+            } catch (e: Exception) {
+                runCatching {
+                    Log.e(TAG, "Failed to read stapled OCSP responses from ExtendedSSLSession.getStatusResponses()", e)
+                }
+                StapleReadResult.Unavailable(
+                    "Revocation status unavailable: unable to read the stapled OCSP response from the TLS session " +
+                        "(platform API unavailable)",
+                    e
+                )
+            }
+        }
+
+        private fun readViaPublicApi(session: ExtendedSSLSession): List<ByteArray> {
+            val method = ExtendedSSLSession::class.java.getMethod("getStatusResponses")
+            val raw = method.invoke(session) as? List<*> ?: return emptyList()
+            return raw.mapNotNull { it as? ByteArray }
         }
     }
 }
