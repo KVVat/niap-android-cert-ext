@@ -21,11 +21,11 @@ plugins {
 }
 
 android {
-    namespace = "com.android.niap.cert.service"
+    namespace = "com.example.niap.cert.ext.manager"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.android.niap.cert.service"
+        applicationId = "com.example.niap.cert.ext.manager"
         minSdk = 32
         targetSdk = 34
         versionCode = 1

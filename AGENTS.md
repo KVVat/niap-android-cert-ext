@@ -4,31 +4,6 @@ This document contains architectural context, workflows, and guidelines for LLM 
 
 ---
 
-## ⚠️ Crucial Context Distinction: OS-Level vs. App-Level Modes (Do Not Mix!)
-
-This repository contains **two completely separate implementation tracks** for NIAP compliance. As an AI agent, you must **NEVER** confuse the source files, configurations, or target build tasks between these two contexts:
-
-| Track / Context | OS-Level Platform Integration (Patched OS) | App-Level Fallback Library (Stock OS) |
-| :--- | :--- | :--- |
-| **Primary Target** | Custom OS builds (e.g., Stallion userdebug) with platform patches. | Standard, unmodified retail Android devices. |
-| **Enforcement Layer**| Patched Android OS Framework & Conscrypt (transparently). | Custom client library (`cert-lib`) bundled inside the app. |
-| **Core Modules** | `poc_patch_for_26q2`, `cert-manager-system`, `cert-testapp-system`, `strict-browser-app` | `cert-lib`, `cert-manager`, `cert-test-app`, `validator-test-app` |
-| **Config Style** | Declarative `<security-profile name="niap-strict">` in standard `network-security-config.xml`. | Custom configuration XML parsed by `cert-lib`. |
-| **Service Daemon** | `cert-manager-system` (Privileged platform-signed system app). | `cert-manager` (Standard third-party foreground service). |
-
-### Actionable Rules for AI Agents:
-1. **Never reference the wrong directory**: If a task asks you to debug or verify the platform-level strict mTLS/EST enrollment, do **NOT** modify or inspect the files in `cert-manager` or `cert-test-app`. You must edit or reference `cert-manager-system` or `cert-testapp-system`.
-2. **Build Output Name Collision Alert**:
-   - Both `cert-manager` and `cert-manager-system` copy their output to the runner under the same filename: `cert-manager-debug.apk`.
-   - Both `cert-test-app` and `cert-testapp-system` copy their output under `cert-test-app-debug.apk`.
-   - **Always double check which gradle build task you run!** Mixing these up will overwrite the runner's resources with the wrong implementation, leading to silent test failures or incorrect verification results.
-3. **Understand which network security config is active**:
-   - In the **OS-Level track**, the platform's Network Security Config parser is patched to natively understand `<security-profile name="niap-strict">` (demonstrated in `strict-browser-app`).
-   - In the **App-Level track**, standard Android network security config does not support this tag; instead, `cert-lib` parses its own custom XML or operates programmatically.
-4. **Privileged System App Rule**: `cert-manager-system` runs as a platform-signed privileged app. Never apply `<security-profile name="niap-strict">` to its own config. It must maintain standard TLS posture to communicate with system components.
-
----
-
 ## 1. Starting and Stopping TestBed Core (MCP Server)
 This project integrates with a desktop-based automation runner and MCP server hosted by the `testbed-core` application on port `11452` (`localhost:11452`). The server must be active for the agent to interface with physical devices or emulators.
 
@@ -107,51 +82,3 @@ When the agent is required to enter a wait state (e.g. waiting for a compilation
 For testing security certificate acquisitions (EST protocol) and client-side mutual TLS actions, run a local mock container based on **Cisco libest** and NGINX (configured under `est-server/`).
 * See [est-server/README.md](est-server/README.md) for full docker deployment guidelines.
 * Ensure the environment signature algorithm is configured to **SHA-384** (via `EST_CERT_PROFILE=niap`) to properly satisfy Common Criteria / NIAP verification criteria during automated runs.
-
----
-
-*** DONT USE AOSP BUILD ****
-*** DONT USE AOSP BUILD ****
-*** DONT USE AOSP BUILD ****
-*** DONT USE AOSP BUILD ****
-*** DONT USE AOSP BUILD ****
-*** DONT USE AOSP BUILD ****
-*** DONT USE AOSP BUILD ****
-*** DONT USE AOSP BUILD ****
-
-## 8. Custom Framework Build & Flash (Stallion)
-When testing framework modifications (like `NetworkSecurityConfig` parsing) on a physical Pixel 10a (`stallion`), building the full OS using the correct internal target is required to prevent "Your device is corrupt" (AVB dm-verity) errors:
-
-1. **Correct Lunch Target**: Always use `stallion-trunk_staging-userdebug` (or equivalent Google internal target). **Never use `aosp_stallion`**, as pure AOSP builds lack proprietary Vendor configs and signatures, causing boot failures when flashed over official internal builds.
-2. **Build Command**: Use `m dist` to package all images:
-   ```bash
-   source build/envsetup.sh
-   lunch stallion-trunk_staging-userdebug
-   m dist
-   ```
-3. **Flashing & Publishing**: The agent **must never** execute fastboot commands or copy OS images back into the Git repository workspace. Upon a successful build, the agent's role is to copy the images from `out/dist/` directly to the Google Drive mount at `/usr/local/google/home/wkouki/DriveFileStream/My Drive/android_security/stallion/<yyyyMMdd_HHmmss>/`. Flashing the physical device via USB is the sole responsibility of the user, executing the flash script locally.
-
----
-
-## 9. POC Proposal & Reviewer Feedback Insights
-When designing and discussing the `niap-strict` NetworkSecurityConfig profile with Android platform reviewers, remember these critical architectural decisions:
-
-1. **Per-App Scoping**: The `<security-profile name="niap-strict">` and `<est-server>` settings are strictly scoped **per-app** via the `network-security-config.xml`. They do NOT globally override the Android OS TLS behavior.
-2. **Dynamic Revocation Fetching vs. Static Resources**: MDF PP (`FIA_X509_EXT.1.2`, `1.4`) requires the platform to dynamically read the exact CRL/OCSP endpoints (CDP/AIA extensions) from the server's certificate during the TLS handshake and fetch them over the network. Shipping static revocation files inside the app's `res/raw/` is non-compliant because revocation lists have very short lifespans.
-3. **Out-of-band Plaintext CRL Fetching**: Fetching CRL over HTTP is an industry standard (RFC 6960) to avoid HTTPS chicken-and-egg loops. Because an app setting `cleartextTrafficPermitted="false"` blocks standard Java CRL fetches (tracked in b/218682652), we MUST fetch CRL out-of-band via a system service to safely bypass the app's restriction.
-4. **Trust Anchors (`@raw` vs `user`)**: While user-installed certificates (`src="user"`) are blocked by the strict profile to prevent local MITM risks, developer-embedded certificates (`src="@raw/..."`) are treated as "Embedded CA" under MDF PP and are fully permitted alongside system trust anchors.
-5. **Exception Handling Design**: We DO NOT create new API exception subclasses (like `NiapCertificateException`) because standard HTTP clients (like OkHttp) wrap them in `SSLHandshakeException` anyway. Instead, we throw standard `CertPathValidatorException` with extremely detailed String messages so developers can clearly identify NIAP rule violations in Logcat.
-
----
-
-## 10. System Apps vs Third-Party Apps (`cert-manager-system`)
-**CRITICAL RULE**: The `cert-manager-system` is a Privileged System App. You must **NOT** configure its `network_security_config.xml` to use `<security-profile name="niap-strict">`. The NIAP strict TLS profile is intended strictly for third-party/user-installed applications (like `cert-test-app`). System services should maintain their standard network security posture.
-
----
-
-## 11. Required Verification Environment Combination
-When validating Phase 3 and beyond, based on the `niap_poc_proposal_draft.md`, the verification MUST be performed with the following specific combination:
-1. **Patched OS**: The POC build flashed with the custom `NetworkSecurityConfig` modifications.
-2. **`cert-manager-system`**: Must be explicitly installed as a Privileged System App (located in `/system/priv-app/`).
-3. **`cert-test-app`**: Installed as a standard third-party application.
-All tests must ensure this exact combination is in place.

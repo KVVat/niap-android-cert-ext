@@ -47,9 +47,10 @@ import javax.net.ssl.X509TrustManager
  * instance until [close] is called.
  */
 class NiapCertManager(private val context: Context) {
-    private var service: INiapCertManager? = null
-    private var latch = CountDownLatch(1)
-    private var isBinding = false
+@Volatile private var service: INiapCertManager? = null
+@Volatile private var latch = CountDownLatch(1)
+@Volatile private var isBinding = false
+
 
     /**
      * Pending enrollment futures. We keep a strong reference to each callback's
@@ -98,9 +99,9 @@ class NiapCertManager(private val context: Context) {
         isBinding = true
         if (latch.count == 0L) latch = CountDownLatch(1)
         val intent = Intent("com.android.niap.cert.service.BIND").apply {
-            setPackage("com.android.niap.cert.service")
+            setPackage("com.example.niap.cert.ext.manager")
         }
-        Log.d("NiapCertManager", "Initiating bindService to com.android.niap.cert.service")
+        Log.d("NiapCertManager", "Initiating bindService to com.example.niap.cert.ext.manager")
         return context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
     }
 
@@ -224,18 +225,34 @@ class NiapCertManager(private val context: Context) {
     }
 
     /**
+     * Returns an [javax.net.ssl.SSLSocketFactory] backed by [getSslContext] that also enforces
+     * the TLS Extended Master Secret (EMS) extension on TLS 1.2 connections.
+     */
+    fun getSslSocketFactory(
+        alias: String,
+        trustedCaPem: String? = null,
+        requireExtendedMasterSecret: Boolean = true
+    ): javax.net.ssl.SSLSocketFactory {
+        val sslCtx = getSslContext(alias, trustedCaPem)
+        return com.android.niap.cert.validator.VerifiableSSLSocketFactory(
+            delegate = sslCtx.socketFactory,
+            requireExtendedMasterSecret = requireExtendedMasterSecret
+        )
+    }
+
+    /**
      * Performs an mTLS GET request to [protectedUrl] using the enrolled certificate.
      *
      * Kept as a thin convenience wrapper around [getSslContext]; new callers should
-     * use [getKeyManager] / [getSslContext] directly with their preferred HTTP stack.
+     * use [getKeyManager] / [getSslSocketFactory] directly with their preferred HTTP stack.
      * Returns "HTTP <code>\n<body>" or "ERROR\n<message>".
      */
     fun verifyMtls(alias: String, protectedUrl: String, trustedCaPem: String): String {
         return try {
-            val sslCtx = getSslContext(alias, trustedCaPem)
+            val socketFactory = getSslSocketFactory(alias, trustedCaPem)
             val tm = buildTrustManager(trustedCaPem)
             val client = OkHttpClient.Builder()
-                .sslSocketFactory(sslCtx.socketFactory, tm)
+                .sslSocketFactory(socketFactory, tm)
                 .hostnameVerifier { _, _ -> true }
                 .build()
             val response = client.newCall(Request.Builder().url(protectedUrl).get().build()).execute()
