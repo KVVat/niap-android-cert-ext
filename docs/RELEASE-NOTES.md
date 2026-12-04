@@ -16,7 +16,7 @@ This resubmission resolves all five TLS and X.509 findings reported by the evalu
 4. Mutual TLS (client-certificate authentication) is supported in `NiapCertHelper` and `validator-test-app`.
 5. TLS session resumption is enabled via cached `SSLContext` reuse and testable in `validator-test-app`.
 
-All app-level code uses **public Android SDK APIs only** (zero non-SDK / hidden platform API dependencies) and has been verified on stock-policy Android 17 (API 37) and Android 16 (API 36) devices with `26/26` matrix pass and `0` hidden-API denials on both.
+All app-level code uses **public Android SDK APIs only** (zero non-SDK / hidden platform API dependencies) and has been verified on stock-policy Android 17 (API 37) and Android 16 (API 36) devices with `26/26` matrix pass and `0` hidden-API denials on both. The packaged apps log no hidden-API access at all; the last two, which came from the AndroidX AppCompat library in `validator-test-app`, were removed in r5.
 
 ---
 
@@ -67,6 +67,7 @@ Stock-policy Android 16 (API 36) devices do not expose `javax.net.ssl.ExtendedSS
   * Added `versionName = "1.1.0"` (`versionCode = 2`), `BuildConfig.BUILD_TIME`, and `BuildConfig.GIT_SHA`, logged (`I/TestApp : Build: ...`) and displayed on launch.
   * Added an interactive UI when launched without `openurl` (target presets, `HttpsURLConnection` / `OkHttp`, repeat count, trust anchor and client PKCS#12 import through the system document picker, per-request protocol / cipher suite / session ID / `resumed` output).
   * The `resumed` flag is derived from the handshake on the wire (test app only; `cert-lib` is unchanged): TLS 1.3 resumption is reported when the server accepts the pre-shared key (`pre_shared_key` in the ServerHello), TLS 1.2 resumption when the server echoes the client's session ID. Earlier builds compared `SSLSession.getId()` values, which are empty for TLS 1.3 sessions (RFC 8446), so TLS 1.3 PSK resumption on Android 17 was displayed as `resumed=false` although it took place.
+  * No longer depends on AndroidX AppCompat: `MainActivity` is an `androidx.activity.ComponentActivity` with the platform `Theme.Material`. AppCompat 1.6.1 reflected on two non-SDK `View` methods (`View.computeFitSystemWindows`, `ViewGroup.makeOptionalFitsSystemWindows`; greylisted, access allowed). None of the three packaged apps (`validator-test-app`, `cert-manager`, `cert-test-app`) now logs any hidden-API access.
 * **Manual verification tooling**: `tools/tls-lab-repro/manual_servers.sh` keeps one OpenSSL server per scenario running on ports 9443–9455 (with `adb reverse` and the test CA / client PKCS#12 copied to the device) for manual testing from the app UI; [docs/MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md) gives the step-by-step evaluator procedure and the expected result per case.
 * **Documentation**: Updated `README.md`, added evaluated-configuration guidance in `docs/AGD-TLS-guidance.md`, and added the reusable host harness in `tools/tls-lab-repro/`.
 
@@ -83,6 +84,7 @@ All device tests were run under **stock hidden-API policy** (`hidden_api_policy 
 | **Android 16 (API 36) device matrix** | Pixel (`stallion`), `google/stallion/stallion:Baklava/BP2A.250805.062/eng.wkouki:userdebug/dev-keys`, auto-selected `api36` profile (automatic TLS 1.2 pinning + `CertificateStatus` wire capture, no test flags) | **26 / 26 PASS**; **6 / 6 resumption PASS** (TLS 1.2 ticket & SID); **0** hidden-API denials / **0** `niap` warnings |
 | **Automated static & unit checks** | `tools/check-no-hidden-api.sh`, Android Lint (`PrivateApi` checks), `:cert-lib:testDebugUnitTest` | **PASS** (0 hidden-API violations, 0 lint errors, all JVM unit tests pass) |
 | **r4: wire-based `resumed` flag, manual guide (Android 17)** | Pixel 8 (`shiba`), same Android 17 build; `validator-test-app` with handshake-based resumption detection (`cert-lib` unchanged) | API 37 matrix **26 / 26 PASS**; forced TLS 1.2 wire-capture matrix (`force_tls12_wire=true`, `api36` profile) **26 / 26 PASS**; resumption **12 / 12 RESUMED** with app `resumed=true` (`resumption=psk` for TLS 1.3, `resumption=session_id` for TLS 1.2 tickets / session IDs, both client stacks); all 18 checks of [MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md) (plus `OkHttp` variants) match the documented results; **0** hidden-API denials. The Android 16 code path was exercised on this device through the test-only `force_tls12_wire` switch; the Android 16 device run above predates r4 (the r4 change is limited to the test app's display of resumption). |
+| **r5: `validator-test-app` without AppCompat (Android 17)** | Same Pixel 8 (`shiba`); `MainActivity` as `ComponentActivity` with the platform theme | API 37 matrix **26 / 26 PASS**; TLS 1.3 resumption **RESUMED** (app `resumed=true`, `resumption=psk`); interactive UI renders; **0** `Accessing hidden` and **0** `denied` lines for `validator-test-app`, `cert-manager` and `cert-test-app` |
 
 ---
 
