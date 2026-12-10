@@ -102,6 +102,7 @@ Other commands: `./tools/tls-lab-repro/manual_servers.sh status` shows the state
      ```
 2. **Import the trust anchor.** Tap **IMPORT CA (PEM/DER)**, open **Downloads** in the system file picker, and select the file. *Trust anchor (CA)* changes to `Imported: <file name>`.
 3. **Import the client certificate** (only needed from check 15 on). Tap **IMPORT PKCS#12**, select the `.p12`, and enter its password in **PKCS#12 password**. The default is `changeit`.
+   - Alternatively, use a client certificate from Android KeyChain: install the `.p12` through Settings (**Encryption & credentials** → **Install a certificate** → **VPN & app user certificate**), then tap **CHOOSE FROM KEYCHAIN** in the app and select it. The client-certificate line changes to `KeyChain: <alias>`. PKCS#12 and KeyChain are mutually exclusive; **CLEAR** removes both.
 
 Notes:
 - Imported files are copied into app-private storage. They stay until **CLEAR** is tapped or the app data is cleared.
@@ -202,12 +203,12 @@ check() {   # usage: check <port> [extra am-start arguments...]
 | 1 | `adb shell am start -S -W -n com.example.niap.cert.ext.testapp/.MainActivity -e openurl https://localhost:9443/` (no `ca_b64`) |
 | 2–13 | `check 9443`, `check 9453`, `check 9451`, `check 9452`, `check 9449`, `check 9450`, `check 9454`, `check 9444`, `check 9445`, `check 9446`, `check 9447`, `check 9455` |
 | 14 | `check 9448` |
-| 15 | `check 9448 -e client_p12_b64 "$P12_B64" -e client_p12_pass changeit` |
+| 15 | `check 9448 -e client_p12_b64 "$P12_B64" -e client_p12_pass changeit`, or with a KeyChain certificate (§4 step 3): `check 9448 -e client_keychain_alias <alias>` |
 | 16 | `check 9451 -e repeat 2` |
 | 17 | `check 9443 -e repeat 2` |
 | 18 | add `-e type okhttp3` to any command |
 
-Supported extras: `openurl` (target URL; switches the app to automation mode), `type` (`http` or `okhttp3`), `ca_b64`, `client_p12_b64`, `client_p12_pass` (default `changeit`), and `repeat` (number of sequential requests sharing one session cache).
+Supported extras: `openurl` (target URL; switches the app to automation mode), `type` (`http` or `okhttp3`), `ca_b64`, `client_p12_b64`, `client_p12_pass` (default `changeit`), `client_keychain_alias` (alias of a KeyChain client certificate; the app must have been granted access once through **CHOOSE FROM KEYCHAIN**), and `repeat` (number of sequential requests sharing one session cache).
 
 To run every case for both client stacks and compare against the expected tables automatically, use `./tools/tls-lab-repro/run_matrix.sh` ([AGD §7.2](AGD-TLS-guidance.md)). Stop the manual servers first, because the harness uses port 9443 itself.
 
@@ -226,3 +227,5 @@ To run every case for both client stacks and compare against the expected tables
 ./tools/tls-lab-repro/manual_servers.sh stop
 adb uninstall com.example.niap.cert.ext.testapp     # optional
 ```
+
+If a client certificate was installed into KeyChain (§4 step 3), remove it in Settings (**Encryption & credentials** → **User credentials**).

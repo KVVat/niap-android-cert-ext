@@ -17,6 +17,7 @@
 package com.example.niap.cert.ext.testapp
 
 import android.content.Context
+import android.security.KeyChain
 import android.util.Base64
 import android.util.Log
 import androidx.work.Data
@@ -55,6 +56,9 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
         val clientP12B64 = inputData.getString(ValidatorTestConfig.KEY_CLIENT_P12_B64)
         val clientP12Path = inputData.getString(ValidatorTestConfig.KEY_CLIENT_P12_PATH)
         val clientP12Pass = inputData.getString(ValidatorTestConfig.KEY_CLIENT_P12_PASS) ?: DEFAULT_P12_PASSWORD
+        val clientKeyChainAlias = inputData.getString(ValidatorTestConfig.KEY_CLIENT_KEYCHAIN_ALIAS)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
         val repeat = inputData.getInt(ValidatorTestConfig.KEY_REPEAT, 1).coerceAtLeast(1)
         val forceTls12Wire = inputData.getBoolean(ValidatorTestConfig.KEY_FORCE_TLS12_WIRE, false)
         Log.d(
@@ -81,8 +85,12 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
                 caBytes?.let { mapOf("test_ca" to ByteArrayInputStream(it)) }
             }
 
-            val clientP12Bytes = loadCredentialBytes(clientP12B64, clientP12Path, "PKCS#12")
-            val clientKeyManager = clientP12Bytes?.let { loadClientKeyManager(it, clientP12Pass) }
+            val clientKeyManager = if (clientKeyChainAlias != null) {
+                loadKeyChainKeyManager(clientKeyChainAlias)
+            } else {
+                val clientP12Bytes = loadCredentialBytes(clientP12B64, clientP12Path, "PKCS#12")
+                clientP12Bytes?.let { loadClientKeyManager(it, clientP12Pass) }
+            }
 
             var lastResponseCode = -1
 
@@ -240,6 +248,19 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
         val subjectInfo = if (subjects.isNotEmpty()) subjects.joinToString("; ") else "unknown"
         Log.d("NetworkWorker", "Loaded client certificate from PKCS#12: subject=$subjectInfo")
         return keyManager
+    }
+
+    private fun loadKeyChainKeyManager(alias: String): X509KeyManager {
+        val privateKey = KeyChain.getPrivateKey(applicationContext, alias)
+        val chain = KeyChain.getCertificateChain(applicationContext, alias)
+        if (privateKey == null || chain.isNullOrEmpty()) {
+            throw IllegalStateException(
+                "KeyChain alias '$alias' is not available to this app (not installed or access not granted)"
+            )
+        }
+        val subject = chain.first().subjectX500Principal?.name ?: "unknown"
+        Log.d("NetworkWorker", "Using client certificate from KeyChain: alias=$alias subject=$subject")
+        return KeyChainX509KeyManager(alias, privateKey, chain)
     }
 
     private fun recordRequestResult(
