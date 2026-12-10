@@ -112,7 +112,7 @@ Because TLS 1.3 encrypts the server certificate and `status_request` extensions,
 
 ### Mutual TLS (Client Certificate Authentication)
 * **Direct `X509KeyManager` Support**: Pass an `X509KeyManager` to the `NiapCertHelper` overloads (`openConnection`, `createSSLSocketFactory`, or `configureOkHttp`).
-* **Hardware-Backed Service Credentials**: Use `NiapCertManager.getSslSocketFactory(alias, trustedCaPem, requireExtendedMasterSecret)` (or pass `certManager.getKeyManager(alias)` to `NiapCertHelper`) for keys held by `cert-manager`. Both paths enforce the full NIAP TLS, cipher, EMS, and OCSP stapling policy.
+* **Hardware-Backed Service Credentials**: Use `NiapCertManager.getSslSocketFactory(alias, trustedCaPem, requireExtendedMasterSecret)` (or pass `certManager.getKeyManager(alias)` to `NiapCertHelper`) for keys held by `cert-manager`. Both paths enforce the full NIAP TLS, cipher, EMS, and OCSP stapling policy. Keep `requireExtendedMasterSecret = true` (the default): `false` removes the EMS requirement for TLS 1.2, is outside the evaluated configuration, and exists only for interoperability tests against TLS 1.2 servers without EMS.
 * **Deprecation**: `NiapCertManager.getSslContext()` is `@Deprecated` because a raw `SSLContext` cannot enforce socket-level cipher allowlists, protocol pinning, or EMS.
 
 ### TLS Session Resumption

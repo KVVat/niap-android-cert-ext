@@ -43,6 +43,7 @@ In the evaluated configuration, the following settings are **required**:
 3. **Do NOT disable hostname verification** (e.g. `hostnameVerifier { _, _ -> true }`).
 4. **Do NOT add non-approved cipher suites to `<allowed-cipher-suites>`**: Any cipher suite name outside `NiapTlsPolicy.APPROVED_SUITES` causes `NiapCertHelper.fromConfig()` to throw `IllegalArgumentException` at startup.
 5. **Do NOT replace the `SSLSocketFactory` or `X509TrustManager` configured by `NiapCertHelper`** with platform defaults.
+6. **Do NOT pass `requireExtendedMasterSecret = false` to `NiapCertManager.getSslSocketFactory(...)`**: the parameter exists only for interoperability tests against TLS 1.2 servers that do not support Extended Master Secret. Setting it to `false` removes the EMS requirement for TLS 1.2 and is outside the evaluated configuration.
 
 ---
 
