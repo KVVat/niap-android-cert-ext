@@ -28,6 +28,8 @@
     <string name="label_repeat">Repeat count</string>
     <string name="hint_repeat">1</string>
     <string name="checkbox_force_tls12_wire">Force TLS 1.2 wire-capture path (test)</string>
+    <string name="label_crl_domains">CRL domains (optional, comma-separated)</string>
+    <string name="hint_crl_domains">localhost (leave blank for stapled OCSP only)</string>
 
     <string name="section_credentials">Trust Anchor &amp; Client Certificate</string>
     <string name="label_ca">Trust anchor (CA)</string>

@@ -17,6 +17,7 @@
 package com.example.niap.cert.ext.testapp
 
 import androidx.work.Data
+import com.android.niap.cert.validator.CrlDomainRule
 
 data class TargetPreset(
     val label: String,
@@ -51,7 +52,8 @@ data class TestRequestConfig(
     val clientP12B64: String? = null,
     val clientP12Path: String? = null,
     val clientP12Pass: String = DEFAULT_P12_PASSWORD,
-    val clientKeyChainAlias: String? = null
+    val clientKeyChainAlias: String? = null,
+    val crlDomains: String? = null
 ) {
     companion object {
         const val TYPE_HTTP = "http"
@@ -73,6 +75,7 @@ object ValidatorTestConfig {
     const val KEY_CLIENT_P12_PATH = "client_p12_path"
     const val KEY_CLIENT_P12_PASS = "client_p12_pass"
     const val KEY_CLIENT_KEYCHAIN_ALIAS = "client_keychain_alias"
+    const val KEY_CRL_DOMAINS = "crl_domains"
 
     const val KEY_ERROR = "error"
     const val KEY_RESULTS = "results"
@@ -144,12 +147,35 @@ object ValidatorTestConfig {
         return parsed.coerceIn(1, TestRequestConfig.MAX_REPEAT)
     }
 
+    /**
+     * Parses a comma-separated list of CRL domains (from the `crl_domains` Intent extra or UI
+     * field). Prefix a host with `*.` to enable `includeSubdomains = true` (for example,
+     * `*.corp.example`).
+     */
+    fun parseCrlDomains(raw: String?): List<CrlDomainRule> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { token ->
+                if (token.startsWith("*.")) {
+                    CrlDomainRule.parse(token.removePrefix("*."), includeSubdomains = true)
+                } else {
+                    CrlDomainRule.parse(token, includeSubdomains = false)
+                }
+            }
+    }
+
     fun buildWorkData(config: TestRequestConfig): Data {
         val builder = Data.Builder()
             .putString(KEY_URL, config.url.trim())
             .putString(KEY_TYPE, normalizeType(config.type))
             .putInt(KEY_REPEAT, config.repeat.coerceIn(1, TestRequestConfig.MAX_REPEAT))
             .putBoolean(KEY_FORCE_TLS12_WIRE, config.forceTls12Wire)
+
+        if (!config.crlDomains.isNullOrBlank()) {
+            builder.putString(KEY_CRL_DOMAINS, config.crlDomains.trim())
+        }
 
         if (!config.caB64.isNullOrEmpty()) {
             builder.putString(KEY_CA_B64, config.caB64)

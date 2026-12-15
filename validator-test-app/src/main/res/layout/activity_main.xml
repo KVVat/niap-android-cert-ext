@@ -189,6 +189,25 @@
             android:text="@string/checkbox_force_tls12_wire"
             android:visibility="gone" />
 
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:labelFor="@+id/crlDomainsEditText"
+            android:text="@string/label_crl_domains"
+            android:textSize="12sp" />
+
+        <EditText
+            android:id="@+id/crlDomainsEditText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:autofillHints=""
+            android:hint="@string/hint_crl_domains"
+            android:importantForAutofill="no"
+            android:inputType="textUri"
+            android:minHeight="48dp"
+            android:singleLine="true" />
+
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"

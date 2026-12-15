@@ -115,6 +115,7 @@ class MainActivity : ComponentActivity() {
             intent.getStringExtra("client_p12_pass") ?: TestRequestConfig.DEFAULT_P12_PASSWORD
         val clientKeyChainAlias =
             intent.getStringExtra(ValidatorTestConfig.KEY_CLIENT_KEYCHAIN_ALIAS)
+        val crlDomains = intent.getStringExtra(ValidatorTestConfig.KEY_CRL_DOMAINS)
         val repeat = (intent.getStringExtra("repeat")?.toIntOrNull()
             ?: intent.getIntExtra("repeat", 1)).coerceAtLeast(1)
         val forceTls12Wire = intent.getBooleanExtra("force_tls12_wire", false) ||
@@ -129,6 +130,7 @@ class MainActivity : ComponentActivity() {
             TAG,
             "URL to test: $url with type: $type repeat=$repeat " +
                 "forceTls12Wire=$forceTls12Wire " +
+                "crlDomains=${crlDomains ?: "none"} " +
                 "hasCa=${!caB64.isNullOrEmpty()} " +
                 "hasClientCert=${!clientP12B64.isNullOrEmpty() || !clientKeyChainAlias.isNullOrBlank()}"
         )
@@ -153,7 +155,8 @@ class MainActivity : ComponentActivity() {
                 caB64 = caB64,
                 clientP12B64 = clientP12B64,
                 clientP12Pass = clientP12Pass,
-                clientKeyChainAlias = clientKeyChainAlias
+                clientKeyChainAlias = clientKeyChainAlias,
+                crlDomains = crlDomains
             )
             val workRequest = OneTimeWorkRequest.Builder(NetworkWorker::class.java)
                 .setInputData(ValidatorTestConfig.buildWorkData(config))
@@ -497,6 +500,7 @@ class MainActivity : ComponentActivity() {
         val p12Pass = ui.p12PasswordEditText.text?.toString()
             ?.takeIf { it.isNotEmpty() }
             ?: TestRequestConfig.DEFAULT_P12_PASSWORD
+        val crlDomains = ui.crlDomainsEditText.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
 
         val config = TestRequestConfig(
             url = url,
@@ -506,7 +510,8 @@ class MainActivity : ComponentActivity() {
             caPath = importedCaPath,
             clientP12Path = clientCredential.p12Path,
             clientP12Pass = p12Pass,
-            clientKeyChainAlias = clientCredential.keyChainAlias
+            clientKeyChainAlias = clientCredential.keyChainAlias,
+            crlDomains = crlDomains
         )
 
         val workRequest = OneTimeWorkRequest.Builder(NetworkWorker::class.java)

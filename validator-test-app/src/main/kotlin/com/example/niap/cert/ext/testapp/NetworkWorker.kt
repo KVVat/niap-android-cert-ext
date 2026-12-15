@@ -61,9 +61,12 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
             ?.takeIf { it.isNotEmpty() }
         val repeat = inputData.getInt(ValidatorTestConfig.KEY_REPEAT, 1).coerceAtLeast(1)
         val forceTls12Wire = inputData.getBoolean(ValidatorTestConfig.KEY_FORCE_TLS12_WIRE, false)
+        val crlDomainsRaw = inputData.getString(ValidatorTestConfig.KEY_CRL_DOMAINS)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
         Log.d(
             "NetworkWorker",
-            "Starting request to $urlString using $type (repeat=$repeat, forceTls12Wire=$forceTls12Wire)"
+            "Starting request to $urlString using $type (repeat=$repeat, forceTls12Wire=$forceTls12Wire, crlDomains=${crlDomainsRaw ?: "none"})"
         )
 
         val requestSummaries = mutableListOf<String>()
@@ -75,7 +78,13 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
             } else if (NiapTlsPolicy.isForceTls12WireCaptureEnabled) {
                 NiapTlsPolicy.setForceTls12WireCaptureForTesting(applicationContext, false)
             }
-            val helper = NiapCertHelper.getInstance(applicationContext)
+            val parsedCrlDomains = ValidatorTestConfig.parseCrlDomains(crlDomainsRaw)
+            val baseHelper = NiapCertHelper.getInstance(applicationContext)
+            val helper = if (parsedCrlDomains.isNotEmpty()) {
+                baseHelper.withCrlDomains(parsedCrlDomains)
+            } else {
+                baseHelper
+            }
             Log.d("NetworkWorker", "Calling validateUrl")
             helper.validateUrl(urlString)
             Log.d("NetworkWorker", "validateUrl passed")
