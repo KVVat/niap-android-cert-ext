@@ -10,7 +10,7 @@ This repository contains **two completely separate implementation tracks** for N
 
 | Track / Context | OS-Level Platform Integration (Patched OS) | App-Level Fallback Library (Stock OS) |
 | :--- | :--- | :--- |
-| **Primary Target** | Custom OS builds (e.g., Stallion userdebug) with platform patches. | Standard, unmodified retail Android devices. |
+| **Primary Target** | Custom OS builds (e.g., 26Q2 `shiba` userdebug) with platform patches. | Standard, unmodified retail Android devices. |
 | **Enforcement Layer**| Patched Android OS Framework & Conscrypt (transparently). | Custom client library (`cert-lib`) bundled inside the app. |
 | **Core Modules** | `poc_patch_for_26q2`, `cert-manager-system`, `cert-testapp-system`, `strict-browser-app` | `cert-lib`, `cert-manager`, `cert-test-app`, `validator-test-app` |
 | **Config Style** | Declarative `<security-profile name="niap-strict">` in standard `network-security-config.xml`. | Custom configuration XML parsed by `cert-lib`. |
@@ -120,17 +120,27 @@ For testing security certificate acquisitions (EST protocol) and client-side mut
 *** DONT USE AOSP BUILD ****
 *** DONT USE AOSP BUILD ****
 
-## 8. Custom Framework Build & Flash (Stallion)
-When testing framework modifications (like `NetworkSecurityConfig` parsing) on a physical Pixel 10a (`stallion`), building the full OS using the correct internal target is required to prevent "Your device is corrupt" (AVB dm-verity) errors:
+## 8. Custom Platform Build, Packaging & Flash (Pixel devices)
+When testing platform modifications (like Network Security Config parsing in Conscrypt) on a physical Pixel device (e.g. `shiba` / Pixel 8, `stallion` / Pixel 10a), build the full OS with the correct internal target to prevent "Your device is corrupt" (AVB dm-verity) errors. All evaluated configurations are the 26Q2 release (workstation tree `~/android-26Q2`).
 
-1. **Correct Lunch Target**: Always use `stallion-trunk_staging-userdebug` (or equivalent Google internal target). **Never use `aosp_stallion`**, as pure AOSP builds lack proprietary Vendor configs and signatures, causing boot failures when flashed over official internal builds.
-2. **Build Command**: Use `m dist` to package all images:
+1. **Correct Lunch Target**: Always use the internal target `<device>-trunk_staging-userdebug` (e.g. `shiba-trunk_staging-userdebug`, `stallion-trunk_staging-userdebug`). **Never use `aosp_*` targets** (e.g. `aosp_shiba`, `aosp_stallion`). They lack the proprietary vendor configs and signatures, so they fail to boot when flashed over internal builds.
+2. **Build Command**:
    ```bash
    source build/envsetup.sh
-   lunch stallion-trunk_staging-userdebug
-   m dist
+   lunch shiba-trunk_staging-userdebug
+   m
    ```
-3. **Flashing & Publishing**: The agent **must never** execute fastboot commands or copy OS images back into the Git repository workspace. Upon a successful build, the agent's role is to copy the images from `out/dist/` directly to the Google Drive mount at `/usr/local/google/home/wkouki/DriveFileStream/My Drive/android_security/stallion/<yyyyMMdd_HHmmss>/`. Flashing the physical device via USB is the sole responsibility of the user, executing the flash script locally.
+   The images (`super.img`, `boot.img`, `fastboot-info.txt`, and so on) are generated under `out/target/product/<device>/`.
+3. **Packaging with cli-flash-station (never the `m dist` output)**: Since Android 17, custom builds can generally be installed only with the local flashstation bundled with the build. Image packages from `m dist` (e.g. `out/dist/<device>-img-*.zip`) cannot be installed. The user developed **cli-flash-station** (`~/AndroidStudioProjects/cli-flash-station` on the workstation) to reproduce that flashing environment locally, and distributes the images packaged with it. Create the archive from a scratch work directory, because the tool stages files under `./.cache/`:
+   ```bash
+   mkdir -p ~/pack_work && cd ~/pack_work
+   ~/AndroidStudioProjects/cli-flash-station/dist/bin/flash-station pack \
+     --dir ~/android-26Q2/out/target/product/<device> \
+     -o ~/pack_work/<yyyyMMdd>_<device>_<purpose>.zip
+   ```
+   Check the result with `unzip -l` and `unzip -tq`. Like the existing archives, it must contain the monolithic `super.img`, the boot, vbmeta and firmware images, `fastboot-info.txt`, `android-info.txt` and `MANIFEST.txt`.
+4. **Publishing**: Copy only that archive to the Google Drive mount at `/usr/local/google/home/wkouki/DriveFileStream/My Drive/android_security_key_dump_image/<release>/<device>/` (e.g. `26Q2/shiba/`). Name it so that its purpose is clear (e.g. `20261215_shiba_android-strict-cert-poc.zip`). Never copy OS images into a Git repository.
+5. **Flashing**: The agent **must never** execute fastboot or flashing commands. Flashing the physical device is the sole responsibility of the user, who runs `flash-station flash --zip <archive>` locally. Flashing a build older than the one on the device (a downgrade) needs a data wipe.
 
 ---
 
