@@ -73,6 +73,14 @@ fi
 "${ADB_CMD[@]}" reverse "tcp:$PORT" "tcp:$PORT"
 "${ADB_CMD[@]}" reverse "tcp:$CRL_PORT" "tcp:$CRL_PORT"
 
+# strict-browser-app is not direct-boot aware: until the user unlocks the device
+# once after boot, its activity is not resolvable and "am start" fails.
+USER_STATE="$("${ADB_CMD[@]}" shell am get-started-user-state 0 2>/dev/null | tr -d '\r' || true)"
+if [ "$USER_STATE" != "RUNNING_UNLOCKED" ]; then
+  echo "ERROR: user 0 is '${USER_STATE:-unknown}'. Unlock the device once after boot, then re-run." >&2
+  exit 2
+fi
+
 SERVE_DIR="$(mktemp -d)"
 TMP_ROWS="$(mktemp)"
 HTTP_PID=""
@@ -156,7 +164,10 @@ while IFS=$'\t' read -r CASE HOST CERT_T KEY_T CHAIN_T ROOT_CRL INTER_CRL ARGS_T
   "${ADB_CMD[@]}" shell am force-stop "$PKG" >/dev/null 2>&1 || true
   "${ADB_CMD[@]}" logcat -c
   URL="https://${HOST}:${PORT}/"
-  "${ADB_CMD[@]}" shell am start -W -n "$PKG/$ACTIVITY" -e openurl "$URL" >/dev/null 2>&1
+  START_OUT="$("${ADB_CMD[@]}" shell am start -W -n "$PKG/$ACTIVITY" -e openurl "$URL" 2>&1 || true)"
+  if echo "$START_OUT" | grep -q "^Error"; then
+    echo "WARN: am start reported an error for $CASE: $(echo "$START_OUT" | grep -m1 '^Error')" >&2
+  fi
 
   RESULT_LINE=""
   for _ in $(seq 1 "$WAIT_STEPS"); do
