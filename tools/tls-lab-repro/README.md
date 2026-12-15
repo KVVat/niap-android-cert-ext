@@ -174,6 +174,12 @@ When `validator-test-app` is launched with the `openurl` intent extra (as used b
 ./tools/tls-lab-repro/manual_servers.sh start    # PKI (if missing), 13 servers on 9443-9455, adb reverse, CA/.p12 -> /sdcard/Download
 ./tools/tls-lab-repro/manual_servers.sh status
 ./tools/tls-lab-repro/manual_servers.sh stop     # stops servers, removes reverses and the copied files
+
+# Single-scenario manual CRL mode (coexists with 9443-9455 using TLS 9460 / HTTP CRL 9470):
+./tools/tls-lab-repro/manual_servers.sh crl-list
+./tools/tls-lab-repro/manual_servers.sh crl-start crl-no-staple-good
+./tools/tls-lab-repro/manual_servers.sh crl-status
+./tools/tls-lab-repro/manual_servers.sh crl-stop
 ```
 
 Stop the manual servers before running `run_case.sh`, `run_resumption.sh` or `run_matrix.sh`, which use port 9443 themselves. The port table, the trust anchor / client certificate import steps and the expected result per port are in [docs/MANUAL-VERIFICATION.md](../../docs/MANUAL-VERIFICATION.md).

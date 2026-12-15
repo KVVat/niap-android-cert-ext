@@ -16,6 +16,7 @@
 
 package com.example.niap.cert.ext.testapp
 
+import com.android.niap.cert.validator.CrlDomainRule
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -279,5 +280,34 @@ class ValidatorTestConfigTest {
             resumption = ResumptionResult(ResumptionStatus.UNKNOWN, ResumptionMethod.UNKNOWN)
         )
         assertTrue(unknown.contains("resumed=unknown"))
+    }
+
+    @Test
+    fun parseCrlDomainsHandlesExactSubdomainsAndBlanks() {
+        assertTrue(ValidatorTestConfig.parseCrlDomains(null).isEmpty())
+        assertTrue(ValidatorTestConfig.parseCrlDomains("   ").isEmpty())
+        assertEquals(
+            listOf(
+                CrlDomainRule("localhost", includeSubdomains = false),
+                CrlDomainRule("corp.example", includeSubdomains = true)
+            ),
+            ValidatorTestConfig.parseCrlDomains(" localhost , *.corp.example , ")
+        )
+    }
+
+    @Test
+    fun buildWorkDataIncludesCrlDomainsWhenNonBlank() {
+        val data = ValidatorTestConfig.buildWorkData(
+            TestRequestConfig(
+                url = "https://localhost:9443/",
+                crlDomains = " localhost "
+            )
+        )
+        assertEquals("localhost", data.getString(ValidatorTestConfig.KEY_CRL_DOMAINS))
+
+        val without = ValidatorTestConfig.buildWorkData(
+            TestRequestConfig(url = "https://localhost:9443/")
+        )
+        assertNull(without.getString(ValidatorTestConfig.KEY_CRL_DOMAINS))
     }
 }

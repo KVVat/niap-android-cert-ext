@@ -22,6 +22,7 @@
   <application
       android:allowBackup="false"
       android:label="NIAP Cert Ext Test App"
+      android:networkSecurityConfig="@xml/network_security_config"
       android:supportsRtl="true"
       android:theme="@android:style/Theme.Material">
     <activity

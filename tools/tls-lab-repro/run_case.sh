@@ -46,6 +46,9 @@ PKI_DIR="${PKI_DIR:-$OUT/pki}"
 LOG_DIR="${LOG_DIR:-$OUT/logs}"
 EXTRA_EXTRAS="${EXTRA_EXTRAS:-}"
 WAIT_STEPS="${WAIT_STEPS:-20}"
+SERVER_CERT="${SERVER_CERT:-$PKI_DIR/server.crt}"
+SERVER_KEY="${SERVER_KEY:-$PKI_DIR/server.key}"
+CA_B64_FILE="${CA_B64_FILE:-$PKI_DIR/ca.b64}"
 
 NAME="$1"
 TYPE="$2"
@@ -54,8 +57,8 @@ if [ "${1:-}" = "--" ]; then
   shift
 fi
 
-if [ ! -f "$PKI_DIR/server.crt" ] || [ ! -f "$PKI_DIR/server.key" ] || [ ! -f "$PKI_DIR/ca.b64" ]; then
-  echo "ERROR: PKI files not found in $PKI_DIR. Run gen_pki.sh first." >&2
+if [ ! -f "$SERVER_CERT" ] || [ ! -f "$SERVER_KEY" ] || [ ! -f "$CA_B64_FILE" ]; then
+  echo "ERROR: PKI files not found ($SERVER_CERT / $SERVER_KEY / $CA_B64_FILE). Run gen_pki.sh first." >&2
   exit 1
 fi
 
@@ -94,8 +97,8 @@ trap cleanup EXIT
 pkill -f "s_server -accept $PORT" 2>/dev/null || true
 
 "$O" s_server -accept "$PORT" \
-  -cert "$PKI_DIR/server.crt" \
-  -key "$PKI_DIR/server.key" \
+  -cert "$SERVER_CERT" \
+  -key "$SERVER_KEY" \
   -www -trace "$@" >"$SLOG" 2>&1 &
 SPID=$!
 
@@ -106,7 +109,7 @@ if ! kill -0 "$SPID" 2>/dev/null; then
   exit 1
 fi
 
-CA_B64="$(tr -d '\r\n' < "$PKI_DIR/ca.b64")"
+CA_B64="$(tr -d '\r\n' < "$CA_B64_FILE")"
 AM_ARGS=(
   shell am start -S -W -n "$PKG/$ACTIVITY"
   -e openurl "https://localhost:$PORT/"

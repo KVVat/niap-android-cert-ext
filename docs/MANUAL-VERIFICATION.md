@@ -213,9 +213,86 @@ check() {   # usage: check <port> [extra am-start arguments...]
 | 17 | `check 9443 -e repeat 2` |
 | 18 | add `-e type okhttp3` to any command |
 
-Supported extras: `openurl` (target URL; switches the app to automation mode), `type` (`http` or `okhttp3`), `ca_b64`, `client_p12_b64`, `client_p12_pass` (default `changeit`), `client_keychain_alias` (alias of a KeyChain client certificate; the app must have been granted access once through **CHOOSE FROM KEYCHAIN**), and `repeat` (number of sequential requests sharing one session cache).
+Supported extras: `openurl` (target URL; switches the app to automation mode), `type` (`http` or `okhttp3`), `ca_b64`, `client_p12_b64`, `client_p12_pass` (default `changeit`), `client_keychain_alias` (alias of a KeyChain client certificate; the app must have been granted access once through **CHOOSE FROM KEYCHAIN**), `crl_domains` (comma-separated HTTP CRL hosts to enable opt-in CRL checking at runtime, e.g. `localhost`; omit for stapled-OCSP-only mode), and `repeat` (number of sequential requests sharing one session cache).
 
 To run every case for both client stacks and compare against the expected tables automatically, use `./tools/tls-lab-repro/run_matrix.sh` ([AGD §7.2](AGD-TLS-guidance.md)). Stop the manual servers first, because the harness uses port 9443 itself.
+
+### 7.1 Opt-in HTTP CRL Verification (`crl_domains`)
+
+`validator-test-app` permits cleartext HTTP only for `localhost` and `127.0.0.1` (`res/xml/network_security_config.xml`) so the lab can verify opt-in CRL checking against local CRL servers over `adb reverse` without rebuilding:
+
+```bash
+adb reverse tcp:9443 tcp:9443
+adb reverse tcp:9470 tcp:9470
+./tools/tls-lab-repro/gen_pki.sh
+./tools/tls-lab-repro/run_crl_matrix.sh
+```
+
+`run_crl_matrix.sh` exercises all 9 CRL scenarios across both `http` and `okhttp3` (18 cases total), using a 3-tier PKI (`root -> intermediate -> leaf`) whose leaf and intermediate certificates carry HTTP `cRLDistributionPoints` on `http://localhost:9470/`:
+
+| Case | Scenario | Expected |
+|---|---|---|
+| `crl-no-staple-good` | No OCSP staple + good leaf & intermediate CRLs | `200` |
+| `crl-no-staple-leaf-revoked` | No OCSP staple + leaf revoked in intermediate CRL | `FAIL` (`REVOKED`, reason `KEY_COMPROMISE`) |
+| `crl-staple-inter-revoked` | Valid leaf OCSP staple + intermediate CA revoked by root CRL | `FAIL` (`REVOKED`, reason `CA_COMPROMISE`) |
+| `crl-expired` | Expired leaf CRL (`nextUpdate` in the past) | `FAIL` (`CRL is expired`) |
+| `crl-signer-no-crlsign` | CRL signed by intermediate CA without `KeyUsage.cRLSign` (MDFPP Test 63) | `FAIL` (`does not have the KeyUsage cRLSign bit set`) |
+| `crl-sha256` | CRL signed with SHA-256 instead of approved SHA-384/SHA-512 | `FAIL` (`ALGORITHM_CONSTRAINED`) |
+| `crl-unreachable` | CRL HTTP server stopped / unreachable | `FAIL` (fail closed) |
+| `crl-host-not-declared` | `crl_domains=example.com` while CDP host is `localhost` | `FAIL` (`not declared in <crl-domains>`) |
+| `crl-staple-good-crls` | Valid leaf OCSP staple + good intermediate CRL | `200` |
+
+To run a single CRL scenario manually (coexists with the 13 servers on ports `9443`–`9455` by using TLS port `9460` and HTTP CRL port `9470`), start that scenario with `manual_servers.sh` — it starts the scenario's TLS and HTTP CRL servers, sets `adb reverse` for ports `9460` and `9470`, and pushes the CRL root CA to `/sdcard/Download/niap-lab-crl-ca.der` for UI import:
+
+```bash
+./tools/tls-lab-repro/manual_servers.sh crl-list
+./tools/tls-lab-repro/manual_servers.sh crl-start crl-no-staple-good
+./tools/tls-lab-repro/manual_servers.sh crl-status
+
+# Run via Intent (pass -e crl_domains example.com for crl-host-not-declared):
+CRL_CA_B64="$(tr -d '\r\n' < tools/tls-lab-repro/out/pki/crl/root.b64)"
+adb shell am start -S -W -n com.example.niap.cert.ext.testapp/.MainActivity \
+  -e openurl "https://localhost:9460/" \
+  -e type http \
+  -e ca_b64 "$CRL_CA_B64" \
+  -e crl_domains localhost
+
+# Stop the manual CRL servers and remove the 9460 / 9470 reverses:
+./tools/tls-lab-repro/manual_servers.sh crl-stop
+```
+
+In interactive mode, import `/sdcard/Download/niap-lab-crl-ca.der`, set the URL to `https://localhost:9460/`, and enter `localhost` in the **CRL domains (optional, comma-separated)** field before tapping **Run Test**; leave it blank for stapled-OCSP-only mode.
+
+**Using a lab CRL server on another host:** Because the prebuilt `validator-test-app` permits cleartext HTTP only for `localhost` and `127.0.0.1`, a certificate whose CDP points to another host fails with `Revocation status unavailable: cleartext HTTP traffic to CRL host '<host>' (<url>) is blocked by the app's network security policy; permit cleartextTrafficPermitted="true" for '<host>' in network_security_config.xml` even when `<host>` is passed in `crl_domains`. To test against a non-localhost CRL server, either:
+
+1. Issue test certificates whose CDP is `http://localhost:<port>/...`, serve the CRLs on `<port>` of the computer running `adb` (or forward that port from it to the lab CRL server), run `adb reverse tcp:<port> tcp:<port>`, and pass `crl_domains=localhost`; or
+2. Add a `<domain-config cleartextTrafficPermitted="true">` entry for `<host>` in `validator-test-app/src/main/res/xml/network_security_config.xml`, rebuild with `./gradlew -PskipTestbedCopy=true :validator-test-app:assembleStrictDebug`, and pass `crl_domains=<host>` (see below).
+
+#### Rebuilding `validator-test-app` with your CRL host
+
+Rebuild from source rather than modifying the packaged APK with APK-editing tools, so the change stays traceable to the tagged source; only that XML line differs and `cert-lib` is unchanged.
+
+1. **Prerequisites**: JDK 17 or newer (we build with JDK 21), the Android SDK with platform **API 34** (`compileSdk = 34`, plus matching build-tools), and `ANDROID_HOME` set in the environment (or `sdk.dir=...` in `local.properties`).
+2. **Source**: Unzip `niap-android-cert-ext.zip` from the submission package (or run `git checkout resubmission-2026-12-04-r8`).
+3. **Edit `network_security_config.xml`**: Add your CRL host inside the existing `<domain-config cleartextTrafficPermitted="true">` block of `validator-test-app/src/main/res/xml/network_security_config.xml` (never set `cleartextTrafficPermitted="true"` on `<base-config>`):
+   ```xml
+   <domain-config cleartextTrafficPermitted="true">
+       <domain includeSubdomains="false">localhost</domain>
+       <domain includeSubdomains="false">127.0.0.1</domain>
+       <domain includeSubdomains="false">crl.lab.example</domain>
+   </domain-config>
+   ```
+4. **Build**:
+   ```bash
+   ./gradlew -PskipTestbedCopy=true :validator-test-app:assembleStrictDebug
+   ```
+   Output APK: `validator-test-app/build/outputs/apk/strict/debug/validator-test-app-strict-debug.apk`.
+5. **Install**: Because the rebuilt APK is signed with your local debug key, uninstall the packaged app first, then install (re-import the test CA and re-grant any KeyChain client-certificate alias if used):
+   ```bash
+   adb uninstall com.example.niap.cert.ext.testapp
+   adb install validator-test-app/build/outputs/apk/strict/debug/validator-test-app-strict-debug.apk
+   ```
+6. **Run**: Pass `-e crl_domains crl.lab.example` via Intent (or enter `crl.lab.example` in the **CRL domains** field in interactive mode).
 
 ## 8. Troubleshooting
 
