@@ -213,9 +213,47 @@ check() {   # usage: check <port> [extra am-start arguments...]
 | 17 | `check 9443 -e repeat 2` |
 | 18 | add `-e type okhttp3` to any command |
 
-Supported extras: `openurl` (target URL; switches the app to automation mode), `type` (`http` or `okhttp3`), `ca_b64`, `client_p12_b64`, `client_p12_pass` (default `changeit`), `client_keychain_alias` (alias of a KeyChain client certificate; the app must have been granted access once through **CHOOSE FROM KEYCHAIN**), and `repeat` (number of sequential requests sharing one session cache).
+Supported extras: `openurl` (target URL; switches the app to automation mode), `type` (`http` or `okhttp3`), `ca_b64`, `client_p12_b64`, `client_p12_pass` (default `changeit`), `client_keychain_alias` (alias of a KeyChain client certificate; the app must have been granted access once through **CHOOSE FROM KEYCHAIN**), `crl_domains` (comma-separated HTTP CRL hosts to enable opt-in CRL checking at runtime, e.g. `localhost`; omit for stapled-OCSP-only mode), and `repeat` (number of sequential requests sharing one session cache).
 
 To run every case for both client stacks and compare against the expected tables automatically, use `./tools/tls-lab-repro/run_matrix.sh` ([AGD §7.2](AGD-TLS-guidance.md)). Stop the manual servers first, because the harness uses port 9443 itself.
+
+### 7.1 Opt-in HTTP CRL Verification (`crl_domains`)
+
+`validator-test-app` permits cleartext HTTP only for `localhost` and `127.0.0.1` (`res/xml/network_security_config.xml`) so the lab can verify opt-in CRL checking against local CRL servers over `adb reverse` without rebuilding:
+
+```bash
+adb reverse tcp:9443 tcp:9443
+adb reverse tcp:9470 tcp:9470
+./tools/tls-lab-repro/gen_pki.sh
+./tools/tls-lab-repro/run_crl_matrix.sh
+```
+
+`run_crl_matrix.sh` exercises all 9 CRL scenarios across both `http` and `okhttp3` (18 cases total), using a 3-tier PKI (`root -> intermediate -> leaf`) whose leaf and intermediate certificates carry HTTP `cRLDistributionPoints` on `http://localhost:9470/`:
+
+| Case | Scenario | Expected |
+|---|---|---|
+| `crl-no-staple-good` | No OCSP staple + good leaf & intermediate CRLs | `200` |
+| `crl-no-staple-leaf-revoked` | No OCSP staple + leaf revoked in intermediate CRL | `FAIL` (`REVOKED`, reason `KEY_COMPROMISE`) |
+| `crl-staple-inter-revoked` | Valid leaf OCSP staple + intermediate CA revoked by root CRL | `FAIL` (`REVOKED`, reason `CA_COMPROMISE`) |
+| `crl-expired` | Expired leaf CRL (`nextUpdate` in the past) | `FAIL` (`CRL is expired`) |
+| `crl-signer-no-crlsign` | CRL signed by intermediate CA without `KeyUsage.cRLSign` (MDFPP Test 63) | `FAIL` (`does not have the KeyUsage cRLSign bit set`) |
+| `crl-sha256` | CRL signed with SHA-256 instead of approved SHA-384/SHA-512 | `FAIL` (`ALGORITHM_CONSTRAINED`) |
+| `crl-unreachable` | CRL HTTP server stopped / unreachable | `FAIL` (fail closed) |
+| `crl-host-not-declared` | `crl_domains=example.com` while CDP host is `localhost` | `FAIL` (`not declared in <crl-domains>`) |
+| `crl-staple-good-crls` | Valid leaf OCSP staple + good intermediate CRL | `200` |
+
+To run a single CRL check directly via Intent (assuming the TLS server is on `9443` and the HTTP CRL server is on `9470`):
+
+```bash
+CRL_CA_B64="$(tr -d '\r\n' < tools/tls-lab-repro/out/pki/crl/root.b64)"
+adb shell am start -S -W -n com.example.niap.cert.ext.testapp/.MainActivity \
+  -e openurl "https://localhost:9443/" \
+  -e type http \
+  -e ca_b64 "$CRL_CA_B64" \
+  -e crl_domains localhost
+```
+
+In interactive mode, enter `localhost` in the **CRL domains (optional, comma-separated)** field before tapping **Run Test**; leave it blank for stapled-OCSP-only mode.
 
 ## 8. Troubleshooting
 

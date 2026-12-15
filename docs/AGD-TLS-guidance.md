@@ -24,6 +24,7 @@ In the evaluated configuration, the following settings are **required**:
 | `<enforce-ca-constraints>` | `true` | Rejects end-entity certificates with `BasicConstraints CA=true`. |
 | `<prohibited-tld-wildcards>` | At least `*.COM`, `*.NET`, `*.ORG`, `*.GOV`, `*.EDU` | Blocks overly broad top-level domain wildcard SANs. |
 | `<trust-anchor-policy>` | `SYSTEM_CA_ONLY`, `USER_CA_ONLY`, or `BOTH_CA` | Controls which trust anchors are accepted. Use `USER_CA_ONLY` when pinning to a private/enterprise CA; avoid trusting untrusted user CAs in production. |
+| `<crl-domains>` *(optional)* | Omitted (default, stapled OCSP only) or `<domain includeSubdomains="true\|false">host</domain>` entries | Opt-in HTTP CRL checking for corporate/enterprise apps whose PKI serves CRLs on known hosts (see Section 3.2). Requires matching `cleartextTrafficPermitted="true"` entries in the app's Android `network_security_config.xml`. |
 
 ### 1.2 What the Developer MUST Do
 1. **Route all TLS connections through `NiapCertHelper` or `NiapCertManager.getSslSocketFactory(...)`**:
@@ -66,7 +67,7 @@ Accordingly, `cert-lib` selects its protocol behavior dynamically based on wheth
 | **Supported groups offered** | Platform (Conscrypt) defaults, including `x25519`: there is no public API to change them. | **`secp256r1` and `secp384r1` only**, set with the public `SSLParameters.setNamedGroups()` API; `x25519` is not offered (r7). |
 | **Signature algorithms offered** | Platform (Conscrypt) defaults, including `rsa_pkcs1_sha1`. | Platform (Conscrypt) defaults, including `rsa_pkcs1_sha1`: Conscrypt provides no API to change them (`SSLParameters.setSignatureSchemes()` does not exist on Android 17). |
 | **`SSLEngine`-based connections** | **Fail closed** — cannot access staples without the public platform API. | Supported via `ExtendedSSLSession.getStatusResponses()`. |
-| **Revocation enforcement** | OCSP stapling only, hard-fail (no CRL or online OCSP fallback). | OCSP stapling only, hard-fail (no CRL or online OCSP fallback). |
+| **Revocation enforcement** | OCSP stapling by default, hard-fail; optional opt-in HTTP CRL for declared `<crl-domains>` (Section 3.2). | OCSP stapling by default, hard-fail; optional opt-in HTTP CRL for declared `<crl-domains>` (Section 3.2). |
 
 *\*API 37+ behavior was verified on an Android 17 (API 37) device; see [RELEASE-NOTES §5](RELEASE-NOTES.md).*
 
@@ -108,9 +109,10 @@ To guarantee that no unapproved TLS 1.3 suite can be negotiated:
 * **Supported groups**: On **API 37+**, `cert-lib` offers only `secp256r1` and `secp384r1` (`NiapTlsPolicy.APPROVED_NAMED_GROUPS`) in the `supported_groups` extension, using the public `SSLParameters.setNamedGroups()` API. The TLS 1.3 key share and the TLS 1.2 ECDHE curve are therefore P-256 or P-384, and `x25519` is never offered. If the platform rejects the setting or does not report it back, the connection fails closed with `SSLException`. On **API ≤ 36** there is no public API to change the groups, so the platform defaults (including `x25519`) are offered.
 * **Signature algorithms**: The `signature_algorithms` extension is always the platform (Conscrypt) default list, which includes `rsa_pkcs1_sha1`. Conscrypt provides no API for applications to change it (`SSLParameters.setSignatureSchemes()` does not exist on Android 17).
 
-## 3. Certificate Revocation Behavior (OCSP Stapling Only)
+## 3. Certificate Revocation Behavior (Stapled OCSP and Opt-In HTTP CRL)
 
-* **Offline Stapled OCSP Only**: `cert-lib` validates revocation exclusively via **TLS OCSP stapling** (RFC 6066 `status_request`). It performs **no CRL downloading or checking**, **no online OCSP HTTP queries**, and **no outbound network access** during revocation checking (`PKIXRevocationChecker` configured with `ONLY_END_ENTITY` and `NO_FALLBACK`).
+### 3.1 Default Mode: Offline Stapled OCSP Only
+* **Default (no `<crl-domains>`)**: When `<crl-domains>` is omitted or empty in `res/xml/niap_security_config.xml`, `cert-lib` validates revocation exclusively via **TLS OCSP stapling** (RFC 6066 `status_request`). It performs **no CRL downloading or checking**, **no online OCSP HTTP queries**, and **no outbound network access** during revocation checking (`PKIXRevocationChecker` configured with `ONLY_END_ENTITY` and `NO_FALLBACK`).
 * **Hard-Fail Enforcement (No Override)**: During every full server handshake, `NiapX509TrustManager` obtains the stapled OCSP response — via the plaintext TLS 1.2 `CertificateStatus` handshake message on **API ≤ 36** (`SSLSocket`), or via `ExtendedSSLSession.getStatusResponses()` on **API 37+** — and validates it with `OcspStapleValidator`. (`SSLEngine`-based connections fail closed when the public platform API is unavailable.) Connections are **unconditionally rejected** if the staple is:
   * Missing or empty
   * Revoked (`REVOKED`) or `UNKNOWN`
@@ -118,17 +120,52 @@ To guarantee that no unapproved TLS 1.3 suite can be negotiated:
   * Malformed DER or non-successful `OCSPResponseStatus`
   * Signed by an untrusted or unauthorized responder, or failing signature verification
   * Signed with a non-compliant algorithm or key size
-* **OCSP Cryptographic Constraints (`FIA_X509_EXT.1.1`)**:
-  * **Allowed signature algorithms**:
-    * `ecdsa-with-SHA384` (`1.2.840.10045.4.3.3`)
-    * `ecdsa-with-SHA512` (`1.2.840.10045.4.3.4`)
-    * `sha384WithRSAEncryption` (`1.2.840.113549.1.1.12`)
-    * `sha512WithRSAEncryption` (`1.2.840.113549.1.1.13`)
-  * **Allowed OCSP signer keys** (embedded responder certificate if present, otherwise the issuing CA certificate):
-    * ECDSA on **P-384** or **P-521**
-    * RSA with modulus **≥ 3072 bits**
-* **Resumed Sessions**: On resumed TLS handshakes, the platform TLS stack does not re-invoke `checkServerTrusted`; certificate chain and stapled OCSP checks therefore run on **full handshakes only**.
-* **Operational Compatibility Note**: Because stapled OCSP is mandatory with no override, endpoints whose issuing CA does not operate an OCSP responder (for example, Let's Encrypt, which discontinued OCSP service in 2025) or servers that do not staple a compliant OCSP response cannot be used with `cert-lib`.
+
+### 3.2 Opt-In HTTP CRL Mode (`<crl-domains>`)
+* **Intended Scope**: Opt-in CRL checking is designed for **corporate/enterprise applications** communicating with servers whose PKI publishes HTTP CRLs on known, administrator-controlled hosts. It is disabled by default so general apps make no outbound cleartext requests.
+* **Configuration**: Declare the permitted CRL hosts in `res/xml/niap_security_config.xml`:
+  ```xml
+  <crl-domains>
+      <domain includeSubdomains="false">crl.corp.example</domain>
+      <domain includeSubdomains="true">pki.corp.example</domain>
+  </crl-domains>
+  ```
+* **Mandatory Cleartext Network Security Config**: Because CRL distribution points use `http://` (RFC 5280) and Android blocks cleartext HTTP globally by default, the application MUST also permit cleartext traffic **only** for those exact CRL hosts in its Android `res/xml/network_security_config.xml` (referenced via `android:networkSecurityConfig` in `AndroidManifest.xml`):
+  ```xml
+  <network-security-config>
+      <base-config cleartextTrafficPermitted="false" />
+      <domain-config cleartextTrafficPermitted="true">
+          <domain includeSubdomains="false">crl.corp.example</domain>
+          <domain includeSubdomains="true">pki.corp.example</domain>
+      </domain-config>
+  </network-security-config>
+  ```
+  Do **not** set `cleartextTrafficPermitted="true"` on `<base-config>`. `cert-lib` checks `android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(host)` before fetching and fails closed with a diagnostic message if cleartext is blocked for the CRL host.
+* **Precedence When CRL Is Enabled**:
+  1. **Leaf certificate**: If a stapled OCSP response is present, `OcspStapleValidator` validates it exactly as in default mode; an invalid or revoked staple fails immediately **without** falling back to CRL. If the server omits a staple, `CrlValidator` checks the leaf against its `http://` CRL distribution point (OID `2.5.29.31`).
+  2. **Intermediate CAs**: Every non-trust-anchor CA certificate in the validated chain is **always** checked via its own `http://` CRL distribution point (even when the leaf provided a valid stapled OCSP response).
+  3. **Trust anchor**: The trust anchor is not checked.
+  4. **Fail closed**: If revocation status cannot be determined (missing/non-HTTP CDP, undeclared host, blocked cleartext, unreachable server, invalid/expired CRL), the handshake fails closed with a `CertPathValidatorException` wrapped in `CertificateException`.
+* **Retrieval, Caching, and Validation Rules**:
+  * Only `http://` URIs in `cRLDistributionPoints` (OID `2.5.29.31`) are used; `ldap://` and other schemes are skipped.
+  * HTTP `GET` via `HttpURLConnection` with 5-second connect/read timeouts, 10 MiB maximum size, and at most 3 redirects (each redirect target is re-validated against `http://`, `<crl-domains>`, and `NetworkSecurityPolicy`).
+  * Cached per process in memory until `nextUpdate`, with per-URL locking to deduplicate concurrent fetches and anti-rollback protection (a newly fetched CRL with a smaller `crlNumber` or earlier `thisUpdate` than the cached entry is rejected).
+  * Validated for: issuer DN equality, issuer `KeyUsage.cRLSign` bit (MDFPP 3.3 `FIA_X509_EXT.1` Test 63), cryptographic signature verification with the issuer's public key, signature algorithm and key size constraints (Section 3.3), absence of unsupported critical extensions (delta CRLs and indirect CRLs are rejected), and validity window (`thisUpdate <= now + 5 minutes` and `now < nextUpdate`; `nextUpdate` is required and enforced strictly).
+
+### 3.3 Revocation Cryptographic Constraints (`FIA_X509_EXT.1.1`)
+Applies identically to both stapled OCSP responses and X.509 CRLs:
+* **Allowed signature algorithms**:
+  * `ecdsa-with-SHA384` (`1.2.840.10045.4.3.3`)
+  * `ecdsa-with-SHA512` (`1.2.840.10045.4.3.4`)
+  * `sha384WithRSAEncryption` (`1.2.840.113549.1.1.12`)
+  * `sha512WithRSAEncryption` (`1.2.840.113549.1.1.13`)
+* **Allowed signer keys** (embedded OCSP responder certificate if present, otherwise the issuing CA certificate; for CRLs, the issuing CA certificate):
+  * ECDSA on **P-384** or **P-521**
+  * RSA with modulus **≥ 3072 bits**
+
+### 3.4 Resumed Sessions & Operational Compatibility
+* **Resumed Sessions**: On resumed TLS handshakes, the platform TLS stack does not re-invoke `checkServerTrusted`; certificate chain and revocation checks therefore run on **full handshakes only**.
+* **Operational Compatibility Note**: In default mode (no `<crl-domains>`), endpoints whose issuing CA does not operate an OCSP responder (for example, Let's Encrypt, which discontinued OCSP service in 2025) or servers that do not staple a compliant OCSP response cannot be used. For enterprise PKIs that serve HTTP CRLs on known hosts, declare those hosts in `<crl-domains>` and `network_security_config.xml`.
 
 ---
 
