@@ -61,4 +61,15 @@
     
     <!-- Enforce CA constraints (End-entity must not be a CA). -->
     <enforce-ca-constraints>true</enforce-ca-constraints>
+
+    <!-- Optional: opt-in HTTP CRL revocation checking for declared CRL distribution point domains.
+         When omitted or empty (default), only stapled OCSP is used.
+         When declared, stapled OCSP is still preferred for the leaf certificate; CRL is fetched
+         when no staple is present for the leaf, and always for non-trust-anchor intermediate CAs.
+         The app's Android network_security_config.xml must also permit cleartext traffic for
+         these hosts.
+    <crl-domains>
+        <domain includeSubdomains="false">crl.example.com</domain>
+    </crl-domains>
+    -->
 </niap-security-config>

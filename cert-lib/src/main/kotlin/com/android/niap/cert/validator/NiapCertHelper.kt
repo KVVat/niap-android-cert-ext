@@ -50,8 +50,27 @@ class NiapCertHelper private constructor(
     private val allowedCipherSuites: List<NiapTlsPolicy.CipherSuite> = NiapTlsPolicy.APPROVED_SUITES,
     private val trustAnchorPolicy: TrustAnchorOptions = TrustAnchorOptions.BOTH_CA,
     private val enforceTls12: Boolean = false,
-    private val requireExtendedMasterSecret: Boolean = true
+    private val requireExtendedMasterSecret: Boolean = true,
+    private val crlDomains: List<CrlDomainRule> = emptyList()
 ) {
+    /**
+     * Returns the declared HTTP CRL distribution point domains configured for this helper
+     * (empty when CRL checking is disabled).
+     */
+    fun getCrlDomains(): List<CrlDomainRule> = crlDomains
+
+    /**
+     * Returns a new [NiapCertHelper] sharing this helper's configuration but with [domains] as
+     * its declared HTTP CRL distribution point domains.
+     */
+    fun withCrlDomains(domains: List<CrlDomainRule>): NiapCertHelper = NiapCertHelper(
+        validator = validator,
+        allowedCipherSuites = allowedCipherSuites,
+        trustAnchorPolicy = trustAnchorPolicy,
+        enforceTls12 = enforceTls12,
+        requireExtendedMasterSecret = requireExtendedMasterSecret,
+        crlDomains = domains.toList()
+    )
     enum class TrustAnchorOptions {
         USER_CA_ONLY,
         BOTH_CA,
@@ -96,13 +115,21 @@ class NiapCertHelper private constructor(
         private var instance: NiapCertHelper? = null
 
         /**
-         * Resets the singleton instance and clears cached SSLContexts / socket factories.
+         * Resets the singleton instance and clears cached SSLContexts / socket factories and CRLs.
          */
         fun resetInstance() {
             synchronized(this) {
                 instance?.clearCache()
                 instance = null
             }
+            CrlValidator.defaultCache.clear()
+        }
+
+        /**
+         * Clears the process-wide in-memory CRL cache.
+         */
+        fun clearCrlCache() {
+            CrlValidator.defaultCache.clear()
         }
 
         internal fun clearActiveCaches() {
@@ -116,13 +143,15 @@ class NiapCertHelper private constructor(
             allowedCipherSuites: List<NiapTlsPolicy.CipherSuite> = NiapTlsPolicy.APPROVED_SUITES,
             trustAnchorPolicy: TrustAnchorOptions = TrustAnchorOptions.BOTH_CA,
             enforceTls12: Boolean = false,
-            requireExtendedMasterSecret: Boolean = true
+            requireExtendedMasterSecret: Boolean = true,
+            crlDomains: List<CrlDomainRule> = emptyList()
         ): NiapCertHelper = NiapCertHelper(
             validator = validator,
             allowedCipherSuites = allowedCipherSuites,
             trustAnchorPolicy = trustAnchorPolicy,
             enforceTls12 = enforceTls12,
-            requireExtendedMasterSecret = requireExtendedMasterSecret
+            requireExtendedMasterSecret = requireExtendedMasterSecret,
+            crlDomains = crlDomains.toList()
         )
 
         /**
@@ -133,25 +162,12 @@ class NiapCertHelper private constructor(
                 instance ?: fromConfig(context).also { instance = it }
             }
         }
-        /**
-         * Creates a NiapCertHelper by loading configuration from res/xml/niap_security_config.xml.
-         */
-        fun fromConfig(context: Context): NiapCertHelper {
-            val resId = context.resources.getIdentifier("niap_security_config", "xml", context.packageName)
-            val parser = if (resId != 0) {
-                context.resources.getXml(resId)
-            } else {
-                val libResId = context.resources.getIdentifier("niap_security_config", "xml", "com.android.niap.cert.validator")
-                if (libResId != 0) {
-                    context.resources.getXml(libResId)
-                } else {
-                    throw IllegalStateException("niap_security_config.xml not found")
-                }
-            }
-            
+
+        internal fun fromXmlParser(parser: XmlPullParser): NiapCertHelper {
             var strictSigAlg = true
             val prohibitedTlds = mutableSetOf<String>()
             val allowedCiphers = mutableListOf<String>()
+            val crlDomains = mutableListOf<CrlDomainRule>()
             var trustAnchorPolicy = TrustAnchorOptions.BOTH_CA
             var enforceMandatoryExtensions = true
             var enforceEku = true
@@ -159,14 +175,25 @@ class NiapCertHelper private constructor(
             var enforceTls12 = false
             var requireExtendedMasterSecret = true
             var requiredEkus = listOf("serverAuth")
-            
+
             var eventType = parser.eventType
             var currentTag = ""
-            
+            var inCrlDomains = false
+            var currentDomainIncludeSubdomains = false
+
             while (eventType != XmlPullParser.END_DOCUMENT) {
                 when (eventType) {
                     XmlPullParser.START_TAG -> {
                         currentTag = parser.name
+                        if (currentTag == "crl-domains") {
+                            inCrlDomains = true
+                        } else if (currentTag == "domain" && inCrlDomains) {
+                            currentDomainIncludeSubdomains =
+                                parser.getAttributeValue(null, "includeSubdomains")
+                                    ?.trim()
+                                    ?.toBoolean()
+                                    ?: false
+                        }
                     }
                     XmlPullParser.TEXT -> {
                         val text = parser.text.trim()
@@ -180,6 +207,16 @@ class NiapCertHelper private constructor(
                                 }
                                 "cipher" -> {
                                     allowedCiphers.add(text)
+                                }
+                                "domain" -> {
+                                    if (inCrlDomains) {
+                                        crlDomains.add(
+                                            CrlDomainRule.parse(
+                                                rawHost = text,
+                                                includeSubdomains = currentDomainIncludeSubdomains
+                                            )
+                                        )
+                                    }
                                 }
                                 "trust-anchor-policy" -> {
                                     trustAnchorPolicy = TrustAnchorOptions.valueOf(text.uppercase())
@@ -206,13 +243,18 @@ class NiapCertHelper private constructor(
                         }
                     }
                     XmlPullParser.END_TAG -> {
+                        if (parser.name == "crl-domains") {
+                            inCrlDomains = false
+                        }
+                        if (parser.name == "domain") {
+                            currentDomainIncludeSubdomains = false
+                        }
                         currentTag = ""
                     }
                 }
                 eventType = parser.next()
             }
-            
-           
+
             val validator = NiapCertValidator(
                 strictSigAlg = strictSigAlg,
                 prohibitedTldWildcards = prohibitedTlds,
@@ -223,12 +265,31 @@ class NiapCertHelper private constructor(
             )
             val resolvedSuites = NiapTlsPolicy.resolveAllowedCipherSuites(allowedCiphers)
             return NiapCertHelper(
-                validator,
-                resolvedSuites,
-                trustAnchorPolicy,
-                enforceTls12,
-                requireExtendedMasterSecret
+                validator = validator,
+                allowedCipherSuites = resolvedSuites,
+                trustAnchorPolicy = trustAnchorPolicy,
+                enforceTls12 = enforceTls12,
+                requireExtendedMasterSecret = requireExtendedMasterSecret,
+                crlDomains = crlDomains.toList()
             )
+        }
+
+        /**
+         * Creates a NiapCertHelper by loading configuration from res/xml/niap_security_config.xml.
+         */
+        fun fromConfig(context: Context): NiapCertHelper {
+            val resId = context.resources.getIdentifier("niap_security_config", "xml", context.packageName)
+            val parser = if (resId != 0) {
+                context.resources.getXml(resId)
+            } else {
+                val libResId = context.resources.getIdentifier("niap_security_config", "xml", "com.android.niap.cert.validator")
+                if (libResId != 0) {
+                    context.resources.getXml(libResId)
+                } else {
+                    throw IllegalStateException("niap_security_config.xml not found")
+                }
+            }
+            return fromXmlParser(parser)
         }
     }
 
@@ -317,7 +378,7 @@ class NiapCertHelper private constructor(
         return stackCache.computeIfAbsent(key) {
             val effectiveTls12 = NiapTlsPolicy.effectiveEnforceTls12(enforceTls12)
             val baseTm = createTrustManager(effectiveOptions, parsedAnchors)
-            val niapTrustManager = NiapX509TrustManager(baseTm, validator)
+            val niapTrustManager = NiapX509TrustManager(baseTm, validator, crlDomains)
             val sslContext = if (effectiveTls12) {
                 SSLContext.getInstance("TLSv1.2")
             } else {

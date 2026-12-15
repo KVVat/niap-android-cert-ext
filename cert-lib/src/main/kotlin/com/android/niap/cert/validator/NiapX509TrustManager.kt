@@ -30,16 +30,44 @@ import javax.net.ssl.X509TrustManager
 
 /**
  * Session-aware [X509ExtendedTrustManager] that delegates chain building/verification to [delegate],
- * applies [NiapCertValidator] checks, and enforces hard-fail offline OCSP stapling verification
- * (RFC 6066 / FIA_X509_EXT.1.1) on server handshakes.
+ * applies [NiapCertValidator] checks, and enforces hard-fail revocation verification
+ * (FIA_X509_EXT.1.1) on server handshakes:
+ *
+ * - By default (when [crlDomains] is empty), enforces offline stapled OCSP on the leaf
+ *   certificate only (RFC 6066).
+ * - When [crlDomains] is non-empty (opt-in CRL checking), stapled OCSP is still preferred for
+ *   the leaf certificate (an invalid staple fails without falling back to CRL); if the server
+ *   omits a staple, the leaf is checked via its HTTP CRL distribution point. Non-trust-anchor
+ *   intermediate CAs are always checked via their HTTP CRL distribution points. The trust
+ *   anchor is not checked.
  *
  * Note on TLS session resumption: resumed TLS sessions do not re-invoke [checkServerTrusted],
- * so certificate and stapled OCSP revocation checks run only on full handshakes.
+ * so certificate and revocation checks run only on full handshakes.
  */
-class NiapX509TrustManager(
+class NiapX509TrustManager internal constructor(
     private val delegate: X509TrustManager,
-    private val validator: NiapCertValidator = NiapCertValidator()
+    private val validator: NiapCertValidator,
+    private val crlDomains: List<CrlDomainRule>,
+    private val crlCache: CrlCache,
+    private val crlFetcher: CrlHttpFetcher,
+    private val cleartextChecker: CleartextPolicyChecker,
+    private val clockMs: () -> Long
 ) : X509ExtendedTrustManager() {
+
+    @JvmOverloads
+    constructor(
+        delegate: X509TrustManager,
+        validator: NiapCertValidator = NiapCertValidator(),
+        crlDomains: List<CrlDomainRule> = emptyList()
+    ) : this(
+        delegate = delegate,
+        validator = validator,
+        crlDomains = crlDomains.toList(),
+        crlCache = CrlValidator.defaultCache,
+        crlFetcher = CrlValidator.defaultFetcher,
+        cleartextChecker = CrlValidator.defaultCleartextChecker,
+        clockMs = { System.currentTimeMillis() }
+    )
 
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
         delegate.checkClientTrusted(chain, authType)
@@ -73,6 +101,10 @@ class NiapX509TrustManager(
         delegate.checkServerTrusted(chain, authType)
         if (chain != null) {
             validator.validateCertificate(chain)
+            if (crlDomains.isNotEmpty()) {
+                verifyRevocationWithCrl(chain, session = null, sslSocket = null)
+                return
+            }
         }
         throw CertificateException(
             "Revocation status unavailable: no TLS session available to verify the stapled OCSP response " +
@@ -93,7 +125,7 @@ class NiapX509TrustManager(
         if (chain != null) {
             validator.validateCertificate(chain)
             val sslSocket = socket as? SSLSocket
-            verifyStapledOcsp(chain, sslSocket?.handshakeSession, sslSocket)
+            verifyRevocation(chain, sslSocket?.handshakeSession, sslSocket)
         }
     }
 
@@ -109,12 +141,110 @@ class NiapX509TrustManager(
         }
         if (chain != null) {
             validator.validateCertificate(chain)
-            verifyStapledOcsp(chain, engine?.handshakeSession, sslSocket = null)
+            verifyRevocation(chain, engine?.handshakeSession, sslSocket = null)
         }
     }
 
     override fun getAcceptedIssuers(): Array<X509Certificate> {
         return delegate.acceptedIssuers
+    }
+
+    private fun verifyRevocation(
+        chain: Array<out X509Certificate>,
+        session: SSLSession?,
+        sslSocket: SSLSocket?
+    ) {
+        if (crlDomains.isEmpty()) {
+            verifyStapledOcsp(chain, session, sslSocket)
+        } else {
+            verifyRevocationWithCrl(chain, session, sslSocket)
+        }
+    }
+
+    private fun verifyRevocationWithCrl(
+        chain: Array<out X509Certificate>,
+        session: SSLSession?,
+        sslSocket: SSLSocket?
+    ) {
+        val resolved = RevocationPolicy.resolvePathAndAnchor(
+            chain = chain,
+            acceptedIssuers = delegate.acceptedIssuers,
+            contextLabel = "revocation verification"
+        )
+        val nowMs = clockMs()
+
+        // 1. Leaf certificate: prefer stapled OCSP when present; fall back to CRL only when absent.
+        val leafStaple = readOptionalLeafStaple(session, sslSocket)
+        if (leafStaple != null) {
+            OcspStapleValidator.verify(
+                chain = chain,
+                stapledResponse = leafStaple,
+                acceptedIssuers = delegate.acceptedIssuers
+            )
+        } else {
+            CrlValidator.verifyCertificate(
+                cert = resolved.pathCerts[0],
+                issuerCert = resolved.issuerFor(0),
+                crlDomains = crlDomains,
+                missingCdpPrefix = "Revocation status unavailable: server did not staple an OCSP response and",
+                certIndex = 0,
+                nowMs = nowMs,
+                cache = crlCache,
+                fetcher = crlFetcher,
+                cleartextChecker = cleartextChecker
+            )
+        }
+
+        // 2. Intermediate CAs (all non-trust-anchor CA certificates): always check via CRL.
+        for (i in 1 until resolved.pathCerts.size) {
+            CrlValidator.verifyCertificate(
+                cert = resolved.pathCerts[i],
+                issuerCert = resolved.issuerFor(i),
+                crlDomains = crlDomains,
+                missingCdpPrefix = "Revocation status unavailable: intermediate CA",
+                certIndex = i,
+                nowMs = nowMs,
+                cache = crlCache,
+                fetcher = crlFetcher,
+                cleartextChecker = cleartextChecker
+            )
+        }
+    }
+
+    /**
+     * Reads the leaf stapled OCSP response when available, returning null only when the server
+     * did not staple a response (or no session is available). Platform API errors are never
+     * swallowed and fail closed.
+     */
+    private fun readOptionalLeafStaple(
+        session: SSLSession?,
+        sslSocket: SSLSocket?
+    ): ByteArray? {
+        if (NiapTlsPolicy.isPublicStapleApiAvailable) {
+            if (session == null) return null
+            runCatching {
+                Log.i(TAG, "OCSP staple source: public API (ExtendedSSLSession.getStatusResponses)")
+            }
+            val responses = when (val result = readStatusResponses(session)) {
+                is StapleReadResult.Available -> result.responses
+                is StapleReadResult.Unavailable -> throw CertificateException(result.reason, result.cause)
+            }
+            return responses.firstOrNull { it.isNotEmpty() }
+        } else {
+            if (sslSocket == null) return null
+            val forcedNote = if (NiapTlsPolicy.isForceTls12WireCaptureEnabled) " [forced test mode]" else ""
+            runCatching {
+                Log.i(TAG, "OCSP staple source: TLS 1.2 wire capture (CertificateStatus)$forcedNote")
+            }
+            val capture = WireOcspRegistry.lookup(sslSocket) ?: return null
+            if (capture.negotiatedTls13 || session?.protocol.equals("TLSv1.3", ignoreCase = true)) {
+                throw CertificateException(
+                    "Revocation status unavailable: stapled OCSP responses are not accessible on this platform version " +
+                        "for TLSv1.3 connections"
+                )
+            }
+            return capture.ocspResponse?.takeIf { it.isNotEmpty() }
+        }
     }
 
     private fun verifyStapledOcsp(
