@@ -1,0 +1,541 @@
+From 31fba99bfd604ac4d02d4e3fec7979689249bb93 Mon Sep 17 00:00:00 2001
+From: Koki Watanabe <wkouki@google.com>
+Date: Tue, 15 Dec 2026 04:34:15 +0000
+Subject: [PATCH 3/4] Conscrypt: add StrictCertProfilePKIXCertPathChecker for
+ android-strict-cert
+
+Change-Id: Ia77b0e722b48f572fcf6b05faf2671ff75782840
+---
+ .../StrictCertProfilePKIXCertPathChecker.java | 116 +++++++++++++++++
+ .../java/org/conscrypt/TrustManagerImpl.java  |   4 +
+ ...ictCertProfilePKIXCertPathCheckerTest.java | 115 +++++++++++++++++
+ .../StrictCertProfilePKIXCertPathChecker.java | 117 ++++++++++++++++++
+ .../org/conscrypt/TrustManagerImpl.java       |   4 +
+ ...ictCertProfilePKIXCertPathCheckerTest.java | 116 +++++++++++++++++
+ 6 files changed, 472 insertions(+)
+ create mode 100644 common/src/main/java/org/conscrypt/StrictCertProfilePKIXCertPathChecker.java
+ create mode 100644 common/src/test/java/org/conscrypt/StrictCertProfilePKIXCertPathCheckerTest.java
+ create mode 100644 repackaged/common/src/main/java/com/android/org/conscrypt/StrictCertProfilePKIXCertPathChecker.java
+ create mode 100644 repackaged/common/src/test/java/com/android/org/conscrypt/StrictCertProfilePKIXCertPathCheckerTest.java
+
+diff --git a/common/src/main/java/org/conscrypt/StrictCertProfilePKIXCertPathChecker.java b/common/src/main/java/org/conscrypt/StrictCertProfilePKIXCertPathChecker.java
+new file mode 100644
+index 000000000..2e7f109f0
+--- /dev/null
++++ b/common/src/main/java/org/conscrypt/StrictCertProfilePKIXCertPathChecker.java
+@@ -0,0 +1,116 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.conscrypt;
++
++import java.security.cert.CertPathValidatorException;
++import java.security.cert.Certificate;
++import java.security.cert.CertificateParsingException;
++import java.security.cert.PKIXCertPathChecker;
++import java.security.cert.X509Certificate;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++
++/**
++ * {@link PKIXCertPathChecker} enforcing the strict certificate profile rules on the end-entity
++ * certificate (non-CA, mandatory AKID/SKID/KeyUsage/serverAuth EKU, and prohibited TLD wildcards).
++ */
++@Internal
++final class StrictCertProfilePKIXCertPathChecker extends PKIXCertPathChecker {
++    private static final String OID_SUBJECT_KEY_ID = "2.5.29.14";
++    private static final String OID_KEY_USAGE = "2.5.29.15";
++    private static final String OID_AUTHORITY_KEY_ID = "2.5.29.35";
++    private static final String OID_SERVER_AUTH = "1.3.6.1.5.5.7.3.1";
++    private static final int SAN_DNS_NAME = 2;
++
++    private static final Set<String> PROHIBITED_WILDCARDS = Collections.unmodifiableSet(
++            new HashSet<>(Arrays.asList("*.com", "*.net", "*.org", "*.gov", "*.edu")));
++
++    private final X509Certificate leaf;
++
++    StrictCertProfilePKIXCertPathChecker(X509Certificate leaf) {
++        this.leaf = leaf;
++    }
++
++    @Override
++    public void init(boolean forward) {
++        // No state to initialize.
++    }
++
++    @Override
++    public boolean isForwardCheckingSupported() {
++        return true;
++    }
++
++    @Override
++    public Set<String> getSupportedExtensions() {
++        return null;
++    }
++
++    @Override
++    public void check(Certificate cert, Collection<String> unresolvedCritExts)
++            throws CertPathValidatorException {
++        if (!(cert instanceof X509Certificate) || !cert.equals(leaf)) {
++            return;
++        }
++        X509Certificate x509 = (X509Certificate) cert;
++        if (x509.getBasicConstraints() != -1) {
++            throw new CertPathValidatorException(
++                    "Strict profile: end-entity certificate must not be a CA");
++        }
++        if (x509.getExtensionValue(OID_AUTHORITY_KEY_ID) == null) {
++            throw new CertPathValidatorException(
++                    "Strict profile: end-entity certificate missing AuthorityKeyIdentifier");
++        }
++        if (x509.getExtensionValue(OID_SUBJECT_KEY_ID) == null) {
++            throw new CertPathValidatorException(
++                    "Strict profile: end-entity certificate missing SubjectKeyIdentifier");
++        }
++        if (x509.getExtensionValue(OID_KEY_USAGE) == null) {
++            throw new CertPathValidatorException(
++                    "Strict profile: end-entity certificate missing KeyUsage");
++        }
++        try {
++            List<String> eku = x509.getExtendedKeyUsage();
++            if (eku == null || !eku.contains(OID_SERVER_AUTH)) {
++                throw new CertPathValidatorException(
++                        "Strict profile: end-entity certificate missing serverAuth EKU");
++            }
++            Collection<List<?>> sans = x509.getSubjectAlternativeNames();
++            if (sans != null) {
++                for (List<?> entry : sans) {
++                    if (entry != null && entry.size() >= 2
++                            && Integer.valueOf(SAN_DNS_NAME).equals(entry.get(0))
++                            && entry.get(1) instanceof String) {
++                        String dns = ((String) entry.get(1)).toLowerCase(Locale.US);
++                        if (PROHIBITED_WILDCARDS.contains(dns)) {
++                            throw new CertPathValidatorException(
++                                    "Strict profile: prohibited TLD wildcard in SAN: " + dns);
++                        }
++                    }
++                }
++            }
++        } catch (CertificateParsingException e) {
++            throw new CertPathValidatorException(
++                    "Strict profile: failed to parse end-entity extensions", e);
++        }
++    }
++}
+diff --git a/common/src/main/java/org/conscrypt/TrustManagerImpl.java b/common/src/main/java/org/conscrypt/TrustManagerImpl.java
+index cb176357b..7bd0a9bfd 100644
+--- a/common/src/main/java/org/conscrypt/TrustManagerImpl.java
++++ b/common/src/main/java/org/conscrypt/TrustManagerImpl.java
+@@ -724,6 +724,10 @@ public final class TrustManagerImpl
+                 setOcspResponses(params, endPointCert, ocspData);
+                 params.addCertPathChecker(
+                         new ExtendedKeyUsagePKIXCertPathChecker(clientAuth, endPointCert));
++                if (strictCert) {
++                    params.addCertPathChecker(
++                            new StrictCertProfilePKIXCertPathChecker(endPointCert));
++                }
+                 validator.validate(certPath, params);
+             } catch (InvalidAlgorithmParameterException e) {
+                 throw new CertificateException("Chain validation failed", e);
+diff --git a/common/src/test/java/org/conscrypt/StrictCertProfilePKIXCertPathCheckerTest.java b/common/src/test/java/org/conscrypt/StrictCertProfilePKIXCertPathCheckerTest.java
+new file mode 100644
+index 000000000..89d9c6458
+--- /dev/null
++++ b/common/src/test/java/org/conscrypt/StrictCertProfilePKIXCertPathCheckerTest.java
+@@ -0,0 +1,115 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.conscrypt;
++
++import static org.junit.Assert.fail;
++
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++import java.io.ByteArrayInputStream;
++import java.nio.charset.StandardCharsets;
++import java.security.cert.CertPathValidatorException;
++import java.security.cert.CertificateFactory;
++import java.security.cert.X509Certificate;
++import java.util.Collections;
++
++@RunWith(JUnit4.class)
++public class StrictCertProfilePKIXCertPathCheckerTest {
++    private static final String GOOD_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIICCDCCAY6gAwIBAgIUXuUDbpjBk/ABDJWkK9YbW4VlsPIwCgYIKoZIzj0EAwMw\n" +
++            "GzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLmNvbTAeFw0yNjEyMTUwNDI3MTBaFw0z\n" +
++            "NjEyMTIwNDI3MTBaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5jb20wdjAQBgcq\n" +
++            "hkjOPQIBBgUrgQQAIgNiAAQA01zyj1C/FoCc5oNekOU5AGOJA2QcEoM035WmAlPM\n" +
++            "oVRxUSozb9RXwiI/4+bbQ+6C3mgH9TW4gw7eF6vteeh+fghrXckGT0MNV0V3VdOi\n" +
++            "OCOdkCMRpfClb2+1o9IXzMCjgZIwgY8wDAYDVR0TAQH/BAIwADAdBgNVHQ4EFgQU\n" +
++            "Vetw64tAspAC8Xhn86C63PwG+PIwHwYDVR0jBBgwFoAUVetw64tAspAC8Xhn86C6\n" +
++            "3PwG+PIwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1Ud\n" +
++            "EQQTMBGCD2FwcC5leGFtcGxlLmNvbTAKBggqhkjOPQQDAwNoADBlAjBRGBzfB1zE\n" +
++            "edITVW8Frh50mZZDToYWl/wlZwIWehOgLB6jfASrhVzOaN6RSC2oCmYCMQCMuRP6\n" +
++            "s/Wg9U3WPEEO7NV0oBdYJDznylFUMU+3lZtJOBm5mADWBlDKCLiEWN8m574=\n" +
++            "-----END CERTIFICATE-----\n";
++    private static final String CA_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIICCzCCAZGgAwIBAgIUfKOcV4TdtspkQpbsSdB2FNtlUSQwCgYIKoZIzj0EAwMw\n" +
++            "GzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLmNvbTAeFw0yNjEyMTUwNDI3MTBaFw0z\n" +
++            "NjEyMTIwNDI3MTBaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5jb20wdjAQBgcq\n" +
++            "hkjOPQIBBgUrgQQAIgNiAASuyH5kViY524uoXdfilSNUfBVTcdb3gerfxYDueQtX\n" +
++            "aK5gjF1MfbO2HL8MDaRglUcMmNs1cSKMLxniiswr081ecQwsqZkTmrhY4QMDhpVF\n" +
++            "2geA7cIej2vPEHWbrkKLazSjgZUwgZIwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4E\n" +
++            "FgQUb42iivoJ9VCOjnr/qWuoJ2p5aTowHwYDVR0jBBgwFoAUb42iivoJ9VCOjnr/\n" +
++            "qWuoJ2p5aTowDgYDVR0PAQH/BAQDAgKEMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoG\n" +
++            "A1UdEQQTMBGCD2FwcC5leGFtcGxlLmNvbTAKBggqhkjOPQQDAwNoADBlAjEA3id+\n" +
++            "Eqb92/GdnMksOypzBOv5xlNvKn565BqEbwlpgBKKKH5V9Zq1dLANb8rWsStMAjBB\n" +
++            "UqrSZGaq3nbjgy4HIxBEnYlTii7wWXa14QTjYYFkiaRBOeArfgoyPfWeiPSJEw0=\n" +
++            "-----END CERTIFICATE-----\n";
++    private static final String NO_KU_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIIB9zCCAX2gAwIBAgIUdQuAeWxqN4zFn0EHZEq/Hpk7ZM4wCgYIKoZIzj0EAwMw\n" +
++            "GzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLmNvbTAeFw0yNjEyMTUwNDI3MTBaFw0z\n" +
++            "NjEyMTIwNDI3MTBaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5jb20wdjAQBgcq\n" +
++            "hkjOPQIBBgUrgQQAIgNiAASH33Vq8KQdeeCxdSqYpBdgFwJe98/Ktg7gntKMM28d\n" +
++            "FIsIeH9JnDF02jEoWd/IDwBtDlzQKMYIcgqiK0wMxOgNw0buxgBQViwdrARUFweN\n" +
++            "jq1hItGmXZWViHuTO6hKCzSjgYEwfzAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBQ7\n" +
++            "dUtm+DW1xhTn6+P3Wsv0wv8e+DAfBgNVHSMEGDAWgBQ7dUtm+DW1xhTn6+P3Wsv0\n" +
++            "wv8e+DATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgg9hcHAuZXhhbXBs\n" +
++            "ZS5jb20wCgYIKoZIzj0EAwMDaAAwZQIwXxoLaL+alJZSRE+HN03MUBD3zK7drLNV\n" +
++            "M6J/QHUlEjB9kAnoud5bKuZf0PPfnUFsAjEAqa4drPltPzFZaAwJYW05P8k58E3j\n" +
++            "EQQGEtpS9J96/VT0Z/7ULnxluqe9mBARQJcj\n" +
++            "-----END CERTIFICATE-----\n";
++    private static final String WILDCARD_COM_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIIB/jCCAYSgAwIBAgIUJ3DvGaaEDTN6puj0nq3P9YvROFcwCgYIKoZIzj0EAwMw\n" +
++            "GzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLmNvbTAeFw0yNjEyMTUwNDI3MTBaFw0z\n" +
++            "NjEyMTIwNDI3MTBaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5jb20wdjAQBgcq\n" +
++            "hkjOPQIBBgUrgQQAIgNiAARMGbqOZOV/cuVJluHxwZAbAWgkOz8bAkUuf3gqBEmj\n" +
++            "HViQ/AAQZ0IZKbz/IBPvswE72F1/mYOC7Z20vYS+Hx1JRrc1FDB3nTB5Ppwtqn9z\n" +
++            "c0hcx1dFVVLDul4bRWvkqFijgYgwgYUwDAYDVR0TAQH/BAIwADAdBgNVHQ4EFgQU\n" +
++            "da/0hbKPcEDQ3iVz624yfTS/KlkwHwYDVR0jBBgwFoAUda/0hbKPcEDQ3iVz624y\n" +
++            "fTS/KlkwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBAGA1Ud\n" +
++            "EQQJMAeCBSouY29tMAoGCCqGSM49BAMDA2gAMGUCMQCMoox63AzZF8MX5r/2Q7TJ\n" +
++            "r4QgQlMHjzCqoODGoG4uT4+eiRYjhkHIgVWxF78sSL0CMApahW307NtrBvE1eVvn\n" +
++            "j0TTld2oae233KmbHDUHDt7r087srtdLTArPGwunLBvR2A==\n" +
++            "-----END CERTIFICATE-----\n";
++
++    @Test
++    public void testCompliantLeafPasses() throws Exception {
++        X509Certificate cert = parse(GOOD_PEM);
++        new StrictCertProfilePKIXCertPathChecker(cert).check(cert, Collections.emptySet());
++    }
++
++    @Test
++    public void testRejectsNonCompliantLeaves() throws Exception {
++        for (String pem : new String[] {CA_PEM, NO_KU_PEM, WILDCARD_COM_PEM}) {
++            X509Certificate cert = parse(pem);
++            try {
++                new StrictCertProfilePKIXCertPathChecker(cert).check(cert, Collections.emptySet());
++                fail("Expected CertPathValidatorException");
++            } catch (CertPathValidatorException expected) {
++                // Expected.
++            }
++        }
++    }
++
++    private static X509Certificate parse(String pem) throws Exception {
++        CertificateFactory cf = CertificateFactory.getInstance("X.509");
++        return (X509Certificate) cf.generateCertificate(
++                new ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8)));
++    }
++}
+diff --git a/repackaged/common/src/main/java/com/android/org/conscrypt/StrictCertProfilePKIXCertPathChecker.java b/repackaged/common/src/main/java/com/android/org/conscrypt/StrictCertProfilePKIXCertPathChecker.java
+new file mode 100644
+index 000000000..204a6ac57
+--- /dev/null
++++ b/repackaged/common/src/main/java/com/android/org/conscrypt/StrictCertProfilePKIXCertPathChecker.java
+@@ -0,0 +1,117 @@
++/* GENERATED SOURCE. DO NOT MODIFY. */
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.org.conscrypt;
++
++import java.security.cert.CertPathValidatorException;
++import java.security.cert.Certificate;
++import java.security.cert.CertificateParsingException;
++import java.security.cert.PKIXCertPathChecker;
++import java.security.cert.X509Certificate;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++
++/**
++ * {@link PKIXCertPathChecker} enforcing the strict certificate profile rules on the end-entity
++ * certificate (non-CA, mandatory AKID/SKID/KeyUsage/serverAuth EKU, and prohibited TLD wildcards).
++ */
++@Internal
++final class StrictCertProfilePKIXCertPathChecker extends PKIXCertPathChecker {
++    private static final String OID_SUBJECT_KEY_ID = "2.5.29.14";
++    private static final String OID_KEY_USAGE = "2.5.29.15";
++    private static final String OID_AUTHORITY_KEY_ID = "2.5.29.35";
++    private static final String OID_SERVER_AUTH = "1.3.6.1.5.5.7.3.1";
++    private static final int SAN_DNS_NAME = 2;
++
++    private static final Set<String> PROHIBITED_WILDCARDS = Collections.unmodifiableSet(
++            new HashSet<>(Arrays.asList("*.com", "*.net", "*.org", "*.gov", "*.edu")));
++
++    private final X509Certificate leaf;
++
++    StrictCertProfilePKIXCertPathChecker(X509Certificate leaf) {
++        this.leaf = leaf;
++    }
++
++    @Override
++    public void init(boolean forward) {
++        // No state to initialize.
++    }
++
++    @Override
++    public boolean isForwardCheckingSupported() {
++        return true;
++    }
++
++    @Override
++    public Set<String> getSupportedExtensions() {
++        return null;
++    }
++
++    @Override
++    public void check(Certificate cert, Collection<String> unresolvedCritExts)
++            throws CertPathValidatorException {
++        if (!(cert instanceof X509Certificate) || !cert.equals(leaf)) {
++            return;
++        }
++        X509Certificate x509 = (X509Certificate) cert;
++        if (x509.getBasicConstraints() != -1) {
++            throw new CertPathValidatorException(
++                    "Strict profile: end-entity certificate must not be a CA");
++        }
++        if (x509.getExtensionValue(OID_AUTHORITY_KEY_ID) == null) {
++            throw new CertPathValidatorException(
++                    "Strict profile: end-entity certificate missing AuthorityKeyIdentifier");
++        }
++        if (x509.getExtensionValue(OID_SUBJECT_KEY_ID) == null) {
++            throw new CertPathValidatorException(
++                    "Strict profile: end-entity certificate missing SubjectKeyIdentifier");
++        }
++        if (x509.getExtensionValue(OID_KEY_USAGE) == null) {
++            throw new CertPathValidatorException(
++                    "Strict profile: end-entity certificate missing KeyUsage");
++        }
++        try {
++            List<String> eku = x509.getExtendedKeyUsage();
++            if (eku == null || !eku.contains(OID_SERVER_AUTH)) {
++                throw new CertPathValidatorException(
++                        "Strict profile: end-entity certificate missing serverAuth EKU");
++            }
++            Collection<List<?>> sans = x509.getSubjectAlternativeNames();
++            if (sans != null) {
++                for (List<?> entry : sans) {
++                    if (entry != null && entry.size() >= 2
++                            && Integer.valueOf(SAN_DNS_NAME).equals(entry.get(0))
++                            && entry.get(1) instanceof String) {
++                        String dns = ((String) entry.get(1)).toLowerCase(Locale.US);
++                        if (PROHIBITED_WILDCARDS.contains(dns)) {
++                            throw new CertPathValidatorException(
++                                    "Strict profile: prohibited TLD wildcard in SAN: " + dns);
++                        }
++                    }
++                }
++            }
++        } catch (CertificateParsingException e) {
++            throw new CertPathValidatorException(
++                    "Strict profile: failed to parse end-entity extensions", e);
++        }
++    }
++}
+diff --git a/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java b/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
+index 46806bb97..ff51014b8 100644
+--- a/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
++++ b/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
+@@ -751,6 +751,10 @@ public final class TrustManagerImpl
+                 setOcspResponses(params, endPointCert, ocspData);
+                 params.addCertPathChecker(
+                         new ExtendedKeyUsagePKIXCertPathChecker(clientAuth, endPointCert));
++                if (strictCert) {
++                    params.addCertPathChecker(
++                            new StrictCertProfilePKIXCertPathChecker(endPointCert));
++                }
+                 validator.validate(certPath, params);
+             } catch (InvalidAlgorithmParameterException e) {
+                 throw new CertificateException("Chain validation failed", e);
+diff --git a/repackaged/common/src/test/java/com/android/org/conscrypt/StrictCertProfilePKIXCertPathCheckerTest.java b/repackaged/common/src/test/java/com/android/org/conscrypt/StrictCertProfilePKIXCertPathCheckerTest.java
+new file mode 100644
+index 000000000..1e3e68b26
+--- /dev/null
++++ b/repackaged/common/src/test/java/com/android/org/conscrypt/StrictCertProfilePKIXCertPathCheckerTest.java
+@@ -0,0 +1,116 @@
++/* GENERATED SOURCE. DO NOT MODIFY. */
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.org.conscrypt;
++
++import static org.junit.Assert.fail;
++
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++import java.io.ByteArrayInputStream;
++import java.nio.charset.StandardCharsets;
++import java.security.cert.CertPathValidatorException;
++import java.security.cert.CertificateFactory;
++import java.security.cert.X509Certificate;
++import java.util.Collections;
++
++@RunWith(JUnit4.class)
++public class StrictCertProfilePKIXCertPathCheckerTest {
++    private static final String GOOD_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIICCDCCAY6gAwIBAgIUXuUDbpjBk/ABDJWkK9YbW4VlsPIwCgYIKoZIzj0EAwMw\n" +
++            "GzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLmNvbTAeFw0yNjEyMTUwNDI3MTBaFw0z\n" +
++            "NjEyMTIwNDI3MTBaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5jb20wdjAQBgcq\n" +
++            "hkjOPQIBBgUrgQQAIgNiAAQA01zyj1C/FoCc5oNekOU5AGOJA2QcEoM035WmAlPM\n" +
++            "oVRxUSozb9RXwiI/4+bbQ+6C3mgH9TW4gw7eF6vteeh+fghrXckGT0MNV0V3VdOi\n" +
++            "OCOdkCMRpfClb2+1o9IXzMCjgZIwgY8wDAYDVR0TAQH/BAIwADAdBgNVHQ4EFgQU\n" +
++            "Vetw64tAspAC8Xhn86C63PwG+PIwHwYDVR0jBBgwFoAUVetw64tAspAC8Xhn86C6\n" +
++            "3PwG+PIwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1Ud\n" +
++            "EQQTMBGCD2FwcC5leGFtcGxlLmNvbTAKBggqhkjOPQQDAwNoADBlAjBRGBzfB1zE\n" +
++            "edITVW8Frh50mZZDToYWl/wlZwIWehOgLB6jfASrhVzOaN6RSC2oCmYCMQCMuRP6\n" +
++            "s/Wg9U3WPEEO7NV0oBdYJDznylFUMU+3lZtJOBm5mADWBlDKCLiEWN8m574=\n" +
++            "-----END CERTIFICATE-----\n";
++    private static final String CA_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIICCzCCAZGgAwIBAgIUfKOcV4TdtspkQpbsSdB2FNtlUSQwCgYIKoZIzj0EAwMw\n" +
++            "GzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLmNvbTAeFw0yNjEyMTUwNDI3MTBaFw0z\n" +
++            "NjEyMTIwNDI3MTBaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5jb20wdjAQBgcq\n" +
++            "hkjOPQIBBgUrgQQAIgNiAASuyH5kViY524uoXdfilSNUfBVTcdb3gerfxYDueQtX\n" +
++            "aK5gjF1MfbO2HL8MDaRglUcMmNs1cSKMLxniiswr081ecQwsqZkTmrhY4QMDhpVF\n" +
++            "2geA7cIej2vPEHWbrkKLazSjgZUwgZIwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4E\n" +
++            "FgQUb42iivoJ9VCOjnr/qWuoJ2p5aTowHwYDVR0jBBgwFoAUb42iivoJ9VCOjnr/\n" +
++            "qWuoJ2p5aTowDgYDVR0PAQH/BAQDAgKEMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoG\n" +
++            "A1UdEQQTMBGCD2FwcC5leGFtcGxlLmNvbTAKBggqhkjOPQQDAwNoADBlAjEA3id+\n" +
++            "Eqb92/GdnMksOypzBOv5xlNvKn565BqEbwlpgBKKKH5V9Zq1dLANb8rWsStMAjBB\n" +
++            "UqrSZGaq3nbjgy4HIxBEnYlTii7wWXa14QTjYYFkiaRBOeArfgoyPfWeiPSJEw0=\n" +
++            "-----END CERTIFICATE-----\n";
++    private static final String NO_KU_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIIB9zCCAX2gAwIBAgIUdQuAeWxqN4zFn0EHZEq/Hpk7ZM4wCgYIKoZIzj0EAwMw\n" +
++            "GzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLmNvbTAeFw0yNjEyMTUwNDI3MTBaFw0z\n" +
++            "NjEyMTIwNDI3MTBaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5jb20wdjAQBgcq\n" +
++            "hkjOPQIBBgUrgQQAIgNiAASH33Vq8KQdeeCxdSqYpBdgFwJe98/Ktg7gntKMM28d\n" +
++            "FIsIeH9JnDF02jEoWd/IDwBtDlzQKMYIcgqiK0wMxOgNw0buxgBQViwdrARUFweN\n" +
++            "jq1hItGmXZWViHuTO6hKCzSjgYEwfzAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBQ7\n" +
++            "dUtm+DW1xhTn6+P3Wsv0wv8e+DAfBgNVHSMEGDAWgBQ7dUtm+DW1xhTn6+P3Wsv0\n" +
++            "wv8e+DATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgg9hcHAuZXhhbXBs\n" +
++            "ZS5jb20wCgYIKoZIzj0EAwMDaAAwZQIwXxoLaL+alJZSRE+HN03MUBD3zK7drLNV\n" +
++            "M6J/QHUlEjB9kAnoud5bKuZf0PPfnUFsAjEAqa4drPltPzFZaAwJYW05P8k58E3j\n" +
++            "EQQGEtpS9J96/VT0Z/7ULnxluqe9mBARQJcj\n" +
++            "-----END CERTIFICATE-----\n";
++    private static final String WILDCARD_COM_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIIB/jCCAYSgAwIBAgIUJ3DvGaaEDTN6puj0nq3P9YvROFcwCgYIKoZIzj0EAwMw\n" +
++            "GzEZMBcGA1UEAwwQdGVzdC5leGFtcGxlLmNvbTAeFw0yNjEyMTUwNDI3MTBaFw0z\n" +
++            "NjEyMTIwNDI3MTBaMBsxGTAXBgNVBAMMEHRlc3QuZXhhbXBsZS5jb20wdjAQBgcq\n" +
++            "hkjOPQIBBgUrgQQAIgNiAARMGbqOZOV/cuVJluHxwZAbAWgkOz8bAkUuf3gqBEmj\n" +
++            "HViQ/AAQZ0IZKbz/IBPvswE72F1/mYOC7Z20vYS+Hx1JRrc1FDB3nTB5Ppwtqn9z\n" +
++            "c0hcx1dFVVLDul4bRWvkqFijgYgwgYUwDAYDVR0TAQH/BAIwADAdBgNVHQ4EFgQU\n" +
++            "da/0hbKPcEDQ3iVz624yfTS/KlkwHwYDVR0jBBgwFoAUda/0hbKPcEDQ3iVz624y\n" +
++            "fTS/KlkwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBAGA1Ud\n" +
++            "EQQJMAeCBSouY29tMAoGCCqGSM49BAMDA2gAMGUCMQCMoox63AzZF8MX5r/2Q7TJ\n" +
++            "r4QgQlMHjzCqoODGoG4uT4+eiRYjhkHIgVWxF78sSL0CMApahW307NtrBvE1eVvn\n" +
++            "j0TTld2oae233KmbHDUHDt7r087srtdLTArPGwunLBvR2A==\n" +
++            "-----END CERTIFICATE-----\n";
++
++    @Test
++    public void testCompliantLeafPasses() throws Exception {
++        X509Certificate cert = parse(GOOD_PEM);
++        new StrictCertProfilePKIXCertPathChecker(cert).check(cert, Collections.emptySet());
++    }
++
++    @Test
++    public void testRejectsNonCompliantLeaves() throws Exception {
++        for (String pem : new String[] {CA_PEM, NO_KU_PEM, WILDCARD_COM_PEM}) {
++            X509Certificate cert = parse(pem);
++            try {
++                new StrictCertProfilePKIXCertPathChecker(cert).check(cert, Collections.emptySet());
++                fail("Expected CertPathValidatorException");
++            } catch (CertPathValidatorException expected) {
++                // Expected.
++            }
++        }
++    }
++
++    private static X509Certificate parse(String pem) throws Exception {
++        CertificateFactory cf = CertificateFactory.getInstance("X.509");
++        return (X509Certificate) cf.generateCertificate(
++                new ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8)));
++    }
++}
+-- 
+2.56.1.987.g2ec0ab4260-goog
+

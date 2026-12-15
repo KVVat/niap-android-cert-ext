@@ -1,0 +1,14 @@
+case	host	cert	key	chain	root_crl	inter_crl	s_server_args	expected	notes
+profile-off-rsa2048	127.0.0.1	{{OS_PKI}}/leaf-rsa2048.crt	{{OS_PKI}}/leaf-rsa2048.key	{{CRL_PKI}}/inter.crt	OFF	OFF	-	200	Profile off (127.0.0.1) allows RSA-2048 without CRL (today's behavior)
+strict-good-crls	localhost	{{CRL_PKI}}/leaf.crt	{{CRL_PKI}}/leaf.key	{{CRL_PKI}}/inter.crt	root-good.crl	inter-good.crl	-	200	Profile on + compliant chain + good leaf/intermediate CRLs -> success
+strict-revoked-leaf	localhost	{{CRL_PKI}}/leaf.crt	{{CRL_PKI}}/leaf.key	{{CRL_PKI}}/inter.crt	root-good.crl	inter-leaf-revoked.crl	-	FAIL	Revoked leaf in intermediate CRL -> fail
+strict-revoked-inter	localhost	{{CRL_PKI}}/leaf.crt	{{CRL_PKI}}/leaf.key	{{CRL_PKI}}/inter.crt	root-inter-revoked.crl	inter-good.crl	-	FAIL	Revoked intermediate in root CRL -> fail
+strict-sha256-inter	localhost	{{OS_PKI}}/leaf-sha256-inter.crt	{{OS_PKI}}/leaf-sha256-inter.key	{{OS_PKI}}/inter-sha256.crt	root-good.crl	inter-good.crl	-	FAIL	SHA-256-signed intermediate -> fail
+strict-rsa2048-leaf	localhost	{{OS_PKI}}/leaf-rsa2048.crt	{{OS_PKI}}/leaf-rsa2048.key	{{CRL_PKI}}/inter.crt	root-good.crl	inter-good.crl	-	FAIL	RSA-2048 leaf -> fail
+strict-missing-akid	localhost	{{OS_PKI}}/leaf-no-akid.crt	{{OS_PKI}}/leaf-no-akid.key	{{CRL_PKI}}/inter.crt	root-good.crl	inter-good.crl	-	FAIL	Missing AuthorityKeyIdentifier on leaf -> fail
+strict-missing-skid	localhost	{{OS_PKI}}/leaf-no-skid.crt	{{OS_PKI}}/leaf-no-skid.key	{{CRL_PKI}}/inter.crt	root-good.crl	inter-good.crl	-	FAIL	Missing SubjectKeyIdentifier on leaf -> fail
+strict-missing-ku	localhost	{{OS_PKI}}/leaf-no-ku.crt	{{OS_PKI}}/leaf-no-ku.key	{{CRL_PKI}}/inter.crt	root-good.crl	inter-good.crl	-	FAIL	Missing KeyUsage on leaf -> fail
+strict-prohibited-wildcard	localhost	{{OS_PKI}}/leaf-wildcard.crt	{{OS_PKI}}/leaf-wildcard.key	{{CRL_PKI}}/inter.crt	root-good.crl	inter-good.crl	-	FAIL	Prohibited TLD wildcard (*.com) in SAN -> fail
+strict-undeclared-crl	localhost	{{OS_PKI}}/leaf-undeclared-crl.crt	{{OS_PKI}}/leaf-undeclared-crl.key	{{CRL_PKI}}/inter.crt	root-good.crl	inter-good.crl	-	FAIL	CDP host not declared in <crl-domains> -> fail
+strict-unreachable-crl	localhost	{{CRL_PKI}}/leaf.crt	{{CRL_PKI}}/leaf.key	{{CRL_PKI}}/inter.crt	OFF	OFF	-	FAIL	Unreachable CRL HTTP server -> fail closed
+strict-staple-and-crls-good	localhost	{{CRL_PKI}}/leaf.crt	{{CRL_PKI}}/leaf.key	{{CRL_PKI}}/inter.crt	root-good.crl	inter-good.crl	-status_file {{CRL_PKI}}/leaf-ocsp-good.der	200	Stapled OCSP good + intermediate CRL good -> success

@@ -1,0 +1,1317 @@
+From 596a28eaadc1e92f746ee92a93a2b92c0d6fdae1 Mon Sep 17 00:00:00 2001
+From: Koki Watanabe <wkouki@google.com>
+Date: Tue, 15 Dec 2026 04:44:54 +0000
+Subject: [PATCH 4/4] Conscrypt: add hard-fail CRL revocation checker and
+ ICrlFetcher AIDL
+
+Change-Id: Ic36cf0531b6558b8d4926cf0f1ebde90a204bfc5
+---
+ Android.bp                                    |  16 ++
+ api/platform/current.txt                      |   1 +
+ .../org/conscrypt/NetworkSecurityPolicy.java  |   4 +
+ .../StrictCertRevocationChecker.java          | 223 +++++++++++++++++
+ .../java/org/conscrypt/TrustManagerImpl.java  |   3 +
+ .../StrictCertRevocationCheckerTest.java      | 223 +++++++++++++++++
+ .../security/net/config/CrlFetcherClient.java | 110 +++++++++
+ .../config/NetworkSecurityConfigProvider.java |   5 +
+ .../security/net/config/crl/ICrlFetcher.aidl  |  24 ++
+ .../ConscryptNetworkSecurityPolicy.java       |  13 +
+ .../org/conscrypt/NetworkSecurityPolicy.java  |   4 +
+ .../StrictCertRevocationChecker.java          | 224 ++++++++++++++++++
+ .../org/conscrypt/TrustManagerImpl.java       |   3 +
+ .../StrictCertRevocationCheckerTest.java      | 224 ++++++++++++++++++
+ .../ConscryptNetworkSecurityPolicy.java       |  16 ++
+ srcgen/flagged-api.json                       |   4 +
+ srcgen/stable-core-platform-api.txt           |   1 +
+ 17 files changed, 1098 insertions(+)
+ create mode 100644 common/src/main/java/org/conscrypt/StrictCertRevocationChecker.java
+ create mode 100644 common/src/test/java/org/conscrypt/StrictCertRevocationCheckerTest.java
+ create mode 100644 nsc/src/android/security/net/config/CrlFetcherClient.java
+ create mode 100644 nsc/src/android/security/net/config/crl/ICrlFetcher.aidl
+ create mode 100644 repackaged/common/src/main/java/com/android/org/conscrypt/StrictCertRevocationChecker.java
+ create mode 100644 repackaged/common/src/test/java/com/android/org/conscrypt/StrictCertRevocationCheckerTest.java
+
+diff --git a/Android.bp b/Android.bp
+index c309c7891..2983d9128 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -666,6 +666,7 @@ java_sdk_library {
+     ],
+     static_libs: [
+         "android.security.flags-aconfig-java-export",
++        "conscrypt-crl-fetcher-aidl",
+     ],
+     jarjar_rules: "conscrypt-nsc-jarjar-rules.txt",
+ 
+@@ -1129,3 +1130,18 @@ genrule {
+     cmd: "$(location flatc) -o $(genDir) --java $(in) " +
+         "&& $(location soong_zip) -o $(out) -C $(genDir) -D $(genDir)",
+ }
++
++java_library {
++    name: "conscrypt-crl-fetcher-aidl",
++    srcs: [
++        "nsc/src/android/security/net/config/crl/*.aidl",
++    ],
++    aidl: {
++        local_include_dirs: ["nsc/src"],
++    },
++    sdk_version: "28",
++    min_sdk_version: "28",
++    apex_available: [
++        "com.android.conscrypt",
++    ],
++}
+diff --git a/api/platform/current.txt b/api/platform/current.txt
+index a5fb383fc..76e20f65e 100644
+--- a/api/platform/current.txt
++++ b/api/platform/current.txt
+@@ -59,6 +59,7 @@ package com.android.org.conscrypt {
+   @FlaggedApi("com.android.org.conscrypt.net.flags.certificate_transparency_default_enabled") public class ConscryptNetworkSecurityPolicy {
+     ctor @FlaggedApi("com.android.org.conscrypt.net.flags.certificate_transparency_default_enabled") public ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy);
+     ctor @FlaggedApi("com.android.org.conscrypt.net.flags.strict_cert_profile") public ConscryptNetworkSecurityPolicy(@NonNull libcore.net.NetworkSecurityPolicy, boolean, @Nullable java.util.Set<String>, @Nullable java.util.Set<String>);
++    method @FlaggedApi("com.android.org.conscrypt.net.flags.strict_cert_profile") public static void setStrictCertCrlFetcher(@Nullable java.util.function.Function<String, java.security.cert.X509CRL>);
+   }
+ 
+   @FlaggedApi("com.android.org.conscrypt.net.flags.conscryptx509trustmanager") public interface ConscryptX509TrustManager {
+diff --git a/common/src/main/java/org/conscrypt/NetworkSecurityPolicy.java b/common/src/main/java/org/conscrypt/NetworkSecurityPolicy.java
+index 5c19289f2..3b127668b 100644
+--- a/common/src/main/java/org/conscrypt/NetworkSecurityPolicy.java
++++ b/common/src/main/java/org/conscrypt/NetworkSecurityPolicy.java
+@@ -39,4 +39,8 @@ public interface NetworkSecurityPolicy {
+     default boolean isStrictCertCrlDomainAllowed(String hostname, String crlHost) {
+         return false;
+     }
++
++    default java.security.cert.X509CRL fetchStrictCertCrl(String url) {
++        return null;
++    }
+ }
+diff --git a/common/src/main/java/org/conscrypt/StrictCertRevocationChecker.java b/common/src/main/java/org/conscrypt/StrictCertRevocationChecker.java
+new file mode 100644
+index 000000000..56871d974
+--- /dev/null
++++ b/common/src/main/java/org/conscrypt/StrictCertRevocationChecker.java
+@@ -0,0 +1,223 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.conscrypt;
++
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.security.GeneralSecurityException;
++import java.security.cert.CertPathValidatorException;
++import java.security.cert.CertStore;
++import java.security.cert.CollectionCertStoreParameters;
++import java.security.cert.PKIXParameters;
++import java.security.cert.X509CRL;
++import java.security.cert.X509Certificate;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.Date;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++
++/**
++ * Hard-fail CRL revocation checker for the {@code android-strict-cert} profile.
++ *
++ * <p>When a stapled OCSP response is present for the end-entity certificate, Conscrypt's existing
++ * {@code PKIXRevocationChecker} validates it; intermediate CAs (and the end-entity when no staple
++ * is present) are verified against CRLs fetched out-of-band from declared {@code <crl-domains>}.
++ */
++@Internal
++final class StrictCertRevocationChecker {
++    private static final String OID_CDP = "2.5.29.31";
++    private static final int KEY_USAGE_CRL_SIGN = 6;
++
++    private static final Set<String> ALLOWED_CRL_SIG_OIDS = Collections.unmodifiableSet(
++            new HashSet<>(Arrays.asList(
++                    "1.2.840.113549.1.1.12", // sha384WithRSAEncryption
++                    "1.2.840.113549.1.1.13", // sha512WithRSAEncryption
++                    "1.2.840.10045.4.3.3", // ecdsa-with-SHA384
++                    "1.2.840.10045.4.3.4" // ecdsa-with-SHA512
++            )));
++
++    private static final Set<String> SUPPORTED_CRITICAL_CRL_OIDS = Collections.unmodifiableSet(
++            new HashSet<>(Arrays.asList(
++                    "2.5.29.20", // CRL Number
++                    "2.5.29.28", // Issuing Distribution Point
++                    "2.5.29.35" // Authority Key Identifier
++            )));
++
++    private StrictCertRevocationChecker() {}
++
++    static void check(List<X509Certificate> untrustedChain, X509Certificate trustAnchor,
++                      String host, byte[] ocspData, NetworkSecurityPolicy policy,
++                      PKIXParameters params) throws CertPathValidatorException {
++        List<X509CRL> validatedCrls = new ArrayList<>();
++        Date now = new Date();
++        for (int i = 0; i < untrustedChain.size(); i++) {
++            if (i == 0 && ocspData != null) {
++                // Leaf revocation is checked by PKIXRevocationChecker using the stapled OCSP.
++                continue;
++            }
++            X509Certificate cert = untrustedChain.get(i);
++            X509Certificate issuer =
++                    (i + 1 < untrustedChain.size()) ? untrustedChain.get(i + 1) : trustAnchor;
++            X509CRL crl = fetchAndValidateCrl(cert, issuer, host, policy, now);
++            if (crl.isRevoked(cert)) {
++                throw new CertPathValidatorException(
++                        "Strict profile: certificate revoked by CRL: "
++                                + cert.getSubjectX500Principal());
++            }
++            validatedCrls.add(crl);
++        }
++        if (!validatedCrls.isEmpty() && params != null) {
++            try {
++                params.addCertStore(CertStore.getInstance(
++                        "Collection", new CollectionCertStoreParameters(validatedCrls)));
++            } catch (GeneralSecurityException e) {
++                throw new CertPathValidatorException("Strict profile: failed to attach CRL store",
++                                                     e);
++            }
++        }
++    }
++
++    private static X509CRL fetchAndValidateCrl(X509Certificate cert, X509Certificate issuer,
++                                               String host, NetworkSecurityPolicy policy, Date now)
++            throws CertPathValidatorException {
++        List<String> urls = extractCdpUrls(cert);
++        if (urls.isEmpty()) {
++            throw new CertPathValidatorException(
++                    "Strict profile: certificate has no HTTP/HTTPS CRL distribution point: "
++                            + cert.getSubjectX500Principal());
++        }
++        String lastError = "no allowed CRL distribution point";
++        for (String url : urls) {
++            String crlHost;
++            try {
++                crlHost = URI.create(url).getHost();
++            } catch (IllegalArgumentException e) {
++                lastError = "invalid CDP URI: " + url;
++                continue;
++            }
++            if (!policy.isStrictCertCrlDomainAllowed(host, crlHost)) {
++                lastError = "CRL domain not declared in <crl-domains>: " + crlHost;
++                continue;
++            }
++            X509CRL crl = policy.fetchStrictCertCrl(url);
++            if (crl == null) {
++                lastError = "unreachable or invalid CRL at " + url;
++                continue;
++            }
++            validateCrl(crl, issuer, now);
++            return crl;
++        }
++        throw new CertPathValidatorException(
++                "Strict profile: revocation status unavailable for "
++                        + cert.getSubjectX500Principal() + " (" + lastError + ")");
++    }
++
++    static void validateCrl(X509CRL crl, X509Certificate issuer, Date now)
++            throws CertPathValidatorException {
++        String sigOid = crl.getSigAlgOID();
++        if (sigOid == null || !ALLOWED_CRL_SIG_OIDS.contains(sigOid)) {
++            throw new CertPathValidatorException(
++                    "Strict profile: CRL signature algorithm not allowed: " + sigOid);
++        }
++        if (!crl.getIssuerX500Principal().equals(issuer.getSubjectX500Principal())) {
++            throw new CertPathValidatorException(
++                    "Strict profile: CRL issuer DN does not match issuer certificate");
++        }
++        boolean[] ku = issuer.getKeyUsage();
++        if (ku == null || ku.length <= KEY_USAGE_CRL_SIGN || !ku[KEY_USAGE_CRL_SIGN]) {
++            throw new CertPathValidatorException(
++                    "Strict profile: CRL issuer certificate missing KeyUsage.cRLSign");
++        }
++        try {
++            crl.verify(issuer.getPublicKey());
++        } catch (GeneralSecurityException e) {
++            throw new CertPathValidatorException("Strict profile: CRL signature verification failed",
++                                                 e);
++        }
++        Date thisUpdate = crl.getThisUpdate();
++        Date nextUpdate = crl.getNextUpdate();
++        if (thisUpdate == null || now.before(thisUpdate)) {
++            throw new CertPathValidatorException("Strict profile: CRL is not yet valid");
++        }
++        if (nextUpdate == null || now.after(nextUpdate)) {
++            throw new CertPathValidatorException("Strict profile: CRL has expired");
++        }
++        Set<String> critOids = crl.getCriticalExtensionOIDs();
++        if (critOids != null) {
++            for (String oid : critOids) {
++                if (!SUPPORTED_CRITICAL_CRL_OIDS.contains(oid)) {
++                    throw new CertPathValidatorException(
++                            "Strict profile: CRL has unsupported critical extension: " + oid);
++                }
++            }
++        }
++    }
++
++    static List<String> extractCdpUrls(X509Certificate cert) {
++        byte[] ext = cert.getExtensionValue(OID_CDP);
++        if (ext == null) {
++            return Collections.emptyList();
++        }
++        List<String> urls = new ArrayList<>();
++        // Extension value is DER OCTET STRING wrapping SEQUENCE OF DistributionPoint.
++        // Traverse constructed DER containers and collect context-specific primitive [6] URIs.
++        collectDerUris(ext, 0, ext.length, urls);
++        return urls;
++    }
++
++    private static void collectDerUris(byte[] data, int offset, int end, List<String> out) {
++        int pos = offset;
++        while (pos < end) {
++            int tag = data[pos++] & 0xFF;
++            if (pos >= end) {
++                return;
++            }
++            int lenByte = data[pos++] & 0xFF;
++            int len;
++            if ((lenByte & 0x80) == 0) {
++                len = lenByte;
++            } else {
++                int numBytes = lenByte & 0x7F;
++                if (numBytes == 0 || numBytes > 4 || pos + numBytes > end) {
++                    return;
++                }
++                len = 0;
++                for (int i = 0; i < numBytes; i++) {
++                    len = (len << 8) | (data[pos++] & 0xFF);
++                }
++            }
++            if (len < 0 || pos + len > end) {
++                return;
++            }
++            if (tag == 0x86) { // GeneralName.uniformResourceIdentifier [6] IMPLICIT IA5String
++                String uri = new String(data, pos, len, StandardCharsets.US_ASCII).trim();
++                String lower = uri.toLowerCase(Locale.US);
++                if (lower.startsWith("http://") || lower.startsWith("https://")) {
++                    out.add(uri);
++                }
++            } else if (tag == 0x04 || (tag & 0x20) != 0) {
++                // OCTET STRING wrapper or constructed tag (SEQUENCE / context-specific [0])
++                collectDerUris(data, pos, pos + len, out);
++            }
++            pos += len;
++        }
++    }
++}
+diff --git a/common/src/main/java/org/conscrypt/TrustManagerImpl.java b/common/src/main/java/org/conscrypt/TrustManagerImpl.java
+index 7bd0a9bfd..9e4a29451 100644
+--- a/common/src/main/java/org/conscrypt/TrustManagerImpl.java
++++ b/common/src/main/java/org/conscrypt/TrustManagerImpl.java
+@@ -727,6 +727,9 @@ public final class TrustManagerImpl
+                 if (strictCert) {
+                     params.addCertPathChecker(
+                             new StrictCertProfilePKIXCertPathChecker(endPointCert));
++                    StrictCertRevocationChecker.check(
++                            untrustedChain, trustAnchorChain.get(0).getTrustedCert(),
++                            host, ocspData, policy, params);
+                 }
+                 validator.validate(certPath, params);
+             } catch (InvalidAlgorithmParameterException e) {
+diff --git a/common/src/test/java/org/conscrypt/StrictCertRevocationCheckerTest.java b/common/src/test/java/org/conscrypt/StrictCertRevocationCheckerTest.java
+new file mode 100644
+index 000000000..3ec178a39
+--- /dev/null
++++ b/common/src/test/java/org/conscrypt/StrictCertRevocationCheckerTest.java
+@@ -0,0 +1,223 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.conscrypt;
++
++import static org.junit.Assert.fail;
++
++import org.conscrypt.metrics.CertificateTransparencyVerificationReason;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++import java.io.ByteArrayInputStream;
++import java.nio.charset.StandardCharsets;
++import java.security.cert.CertPathValidatorException;
++import java.security.cert.CertificateFactory;
++import java.security.cert.X509CRL;
++import java.security.cert.X509Certificate;
++import java.util.Collections;
++
++@RunWith(JUnit4.class)
++public class StrictCertRevocationCheckerTest {
++    private static final String CA_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIIB1DCCAVqgAwIBAgIUT+UhzxtDQE85cQQd1lo1MoJ2FoIwCgYIKoZIzj0EAwMw\n" +
++            "GTEXMBUGA1UEAwwOU3RyaWN0IFRlc3QgQ0EwHhcNMjYxMjE1MDQzNTE4WhcNMzYx\n" +
++            "MjEyMDQzNTE4WjAZMRcwFQYDVQQDDA5TdHJpY3QgVGVzdCBDQTB2MBAGByqGSM49\n" +
++            "AgEGBSuBBAAiA2IABFaKIadesqIw4oyYiCnKYi0W0IgP4nSZgSgsFjhFTLSjVNMs\n" +
++            "UmFZ6YbBtxIOTeb30B3oiidwShIm8ja1RdDw6tNHBLpzLIF63fDxao70vqPb9p6y\n" +
++            "4zqAWv1z4lU9yJJDfaNjMGEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC\n" +
++            "AQYwHQYDVR0OBBYEFNAz4bV6VDUiat3q20TV/LPLfDmYMB8GA1UdIwQYMBaAFNAz\n" +
++            "4bV6VDUiat3q20TV/LPLfDmYMAoGCCqGSM49BAMDA2gAMGUCMBUz4kaCFD7JBFOE\n" +
++            "gEYcjZqqSYmUwGiUCOzFvx/5JkZDUbUDOp/J+7EtZFVN6f/h6QIxAOnQDrUFzOmv\n" +
++            "V2V+LAYon6iu3FGYMWhEbk4ePAq9xXaHIHXKQUQCQRxR2mtzrrQC/g==\n" +
++            "-----END CERTIFICATE-----\n";
++    private static final String LEAF_PEM =
++            "Certificate:\n" +
++            "    Data:\n" +
++            "        Version: 3 (0x2)\n" +
++            "        Serial Number: 4096 (0x1000)\n" +
++            "        Signature Algorithm: ecdsa-with-SHA384\n" +
++            "        Issuer: CN=Strict Test CA\n" +
++            "        Validity\n" +
++            "            Not Before: Dec 15 04:35:18 2026 GMT\n" +
++            "            Not After : Dec 12 04:35:18 2036 GMT\n" +
++            "        Subject: CN=leaf.example.com\n" +
++            "        Subject Public Key Info:\n" +
++            "            Public Key Algorithm: id-ecPublicKey\n" +
++            "                Public-Key: (384 bit)\n" +
++            "                pub:\n" +
++            "                    04:03:6e:42:f0:b7:a6:fd:2d:b4:41:bd:ba:9d:b0:\n" +
++            "                    44:56:e2:8b:b4:6a:2c:ed:56:30:d9:1a:0b:22:f6:\n" +
++            "                    85:5f:77:e4:a5:79:91:ca:c1:ab:19:87:a1:6c:99:\n" +
++            "                    3a:f1:25:35:3b:60:a9:4f:8e:21:32:7b:d0:5a:01:\n" +
++            "                    28:95:34:d7:de:6a:6b:6c:d9:9b:f5:bf:b9:3b:d0:\n" +
++            "                    54:30:2c:78:d2:58:57:1b:65:f7:c5:75:8c:0c:39:\n" +
++            "                    a4:a1:96:bf:dd:a6:fd\n" +
++            "                ASN1 OID: secp384r1\n" +
++            "                NIST CURVE: P-384\n" +
++            "        X509v3 extensions:\n" +
++            "            X509v3 Basic Constraints: critical\n" +
++            "                CA:FALSE\n" +
++            "            X509v3 Key Usage: critical\n" +
++            "                Digital Signature\n" +
++            "            X509v3 Extended Key Usage: \n" +
++            "                TLS Web Server Authentication\n" +
++            "            X509v3 Subject Key Identifier: \n" +
++            "                C7:00:C9:FD:A5:47:70:32:AA:05:7F:EF:19:5A:75:E3:18:F6:21:EC\n" +
++            "            X509v3 Authority Key Identifier: \n" +
++            "                D0:33:E1:B5:7A:54:35:22:6A:DD:EA:DB:44:D5:FC:B3:CB:7C:39:98\n" +
++            "            X509v3 CRL Distribution Points: \n" +
++            "                Full Name:\n" +
++            "                  URI:http://crl.example.com/ca.crl\n" +
++            "\n" +
++            "    Signature Algorithm: ecdsa-with-SHA384\n" +
++            "    Signature Value:\n" +
++            "        30:66:02:31:00:b0:e2:79:43:4a:69:0f:24:20:9a:4a:c9:25:\n" +
++            "        59:5a:5d:85:9c:84:48:f4:84:fc:f1:9b:ce:69:59:b1:cd:75:\n" +
++            "        0a:89:78:58:dc:e1:da:f1:01:70:cd:22:2e:19:a7:72:4a:02:\n" +
++            "        31:00:ad:20:13:ce:66:cc:45:af:1f:8b:aa:30:3f:43:2e:e7:\n" +
++            "        f2:a4:74:4a:fe:e4:73:76:e8:3c:6d:63:eb:ff:0e:71:f3:ee:\n" +
++            "        23:d7:55:e5:af:dd:4a:c3:2b:8e:dd:d3:fe:fc\n" +
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIICCTCCAY6gAwIBAgICEAAwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOU3RyaWN0\n" +
++            "IFRlc3QgQ0EwHhcNMjYxMjE1MDQzNTE4WhcNMzYxMjEyMDQzNTE4WjAbMRkwFwYD\n" +
++            "VQQDDBBsZWFmLmV4YW1wbGUuY29tMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEA25C\n" +
++            "8Lem/S20Qb26nbBEVuKLtGos7VYw2RoLIvaFX3fkpXmRysGrGYehbJk68SU1O2Cp\n" +
++            "T44hMnvQWgEolTTX3mprbNmb9b+5O9BUMCx40lhXG2X3xXWMDDmkoZa/3ab9o4Gm\n" +
++            "MIGjMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsG\n" +
++            "AQUFBwMBMB0GA1UdDgQWBBTHAMn9pUdwMqoFf+8ZWnXjGPYh7DAfBgNVHSMEGDAW\n" +
++            "gBTQM+G1elQ1Imrd6ttE1fyzy3w5mDAuBgNVHR8EJzAlMCOgIaAfhh1odHRwOi8v\n" +
++            "Y3JsLmV4YW1wbGUuY29tL2NhLmNybDAKBggqhkjOPQQDAwNpADBmAjEAsOJ5Q0pp\n" +
++            "DyQgmkrJJVlaXYWchEj0hPzxm85pWbHNdQqJeFjc4drxAXDNIi4Zp3JKAjEArSAT\n" +
++            "zmbMRa8fi6owP0Mu5/KkdEr+5HN26DxtY+v/DnHz7iPXVeWv3UrDK47d0/78\n" +
++            "-----END CERTIFICATE-----\n";
++    private static final String GOOD_CRL_PEM =
++            "-----BEGIN X509 CRL-----\n" +
++            "MIHQMFgCAQEwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOU3RyaWN0IFRlc3QgQ0EX\n" +
++            "DTI2MTIxNTA0MzUxOFoXDTI3MTIxNTA0MzUxOFqgDjAMMAoGA1UdFAQDAgEBMAoG\n" +
++            "CCqGSM49BAMDA2gAMGUCMFHnKEZMErT9tZrE/wphkhlI3bNGAt/pykWw1wpJoJOT\n" +
++            "xx1NloM+gpzIIjDRCLRHWwIxAI4pmAgRkkR9E7tsLgN7DFOKR5A8dqbmUOfN8FuK\n" +
++            "10/FBRKFNCzsY12pcIB5G73BGQ==\n" +
++            "-----END X509 CRL-----\n";
++    private static final String SHA256_CRL_PEM =
++            "-----BEGIN X509 CRL-----\n" +
++            "MIHQMFgCAQEwCgYIKoZIzj0EAwIwGTEXMBUGA1UEAwwOU3RyaWN0IFRlc3QgQ0EX\n" +
++            "DTI2MTIxNTA0MzUxOFoXDTI3MTIxNTA0MzUxOFqgDjAMMAoGA1UdFAQDAgECMAoG\n" +
++            "CCqGSM49BAMCA2gAMGUCMQCYQZcP9i6WMPck1wXcbTegXwbZME/CITSaJv9O1DV+\n" +
++            "OISkYCZNfiscUtz6lnSEUmICMDST5r3chxcla7Kf1I8ClB5LgL2Z3GQjhHJsPWVg\n" +
++            "xWXpfOcvkW3i+cfclbdiFSjmAA==\n" +
++            "-----END X509 CRL-----\n";
++    private static final String REVOKED_CRL_PEM =
++            "-----BEGIN X509 CRL-----\n" +
++            "MIHnMG8CAQEwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOU3RyaWN0IFRlc3QgQ0EX\n" +
++            "DTI2MTIxNTA0MzUxOFoXDTI3MTIxNTA0MzUxOFowFTATAgIQABcNMjYxMjE1MDQz\n" +
++            "NTE4WqAOMAwwCgYDVR0UBAMCAQMwCgYIKoZIzj0EAwMDaAAwZQIxANr83Ukn9DF3\n" +
++            "TOaThLSZbXDNNZ+yDUTjvbqdDjIZkHgX9+wAk83TT1PldyDE7P7l+AIwc/kKS0z3\n" +
++            "h1fP/0vg7ZNp1DjXYVDz/jvQfCarncQXZDm64bhlKOakebxvrIfllWyw\n" +
++            "-----END X509 CRL-----\n";
++
++    @Test
++    public void testGoodCrlPasses() throws Exception {
++        X509Certificate ca = parseCert(CA_PEM);
++        X509Certificate leaf = parseCert(LEAF_PEM);
++        X509CRL goodCrl = parseCrl(GOOD_CRL_PEM);
++        StrictCertRevocationChecker.check(
++                Collections.singletonList(leaf), ca, "leaf.example.com", null,
++                fakePolicy(true, goodCrl), null);
++    }
++
++    @Test
++    public void testRevokedCrlFails() throws Exception {
++        assertCheckFails(true, parseCrl(REVOKED_CRL_PEM));
++    }
++
++    @Test
++    public void testSha256CrlFails() throws Exception {
++        assertCheckFails(true, parseCrl(SHA256_CRL_PEM));
++    }
++
++    @Test
++    public void testUndeclaredCrlDomainFails() throws Exception {
++        assertCheckFails(false, parseCrl(GOOD_CRL_PEM));
++    }
++
++    @Test
++    public void testUnreachableCrlFails() throws Exception {
++        assertCheckFails(true, null);
++    }
++
++    private static void assertCheckFails(boolean domainAllowed, X509CRL crl) throws Exception {
++        X509Certificate ca = parseCert(CA_PEM);
++        X509Certificate leaf = parseCert(LEAF_PEM);
++        try {
++            StrictCertRevocationChecker.check(
++                    Collections.singletonList(leaf), ca, "leaf.example.com", null,
++                    fakePolicy(domainAllowed, crl), null);
++            fail("Expected CertPathValidatorException");
++        } catch (CertPathValidatorException expected) {
++            // Expected.
++        }
++    }
++
++    private static NetworkSecurityPolicy fakePolicy(boolean domainAllowed, X509CRL crl) {
++        return new NetworkSecurityPolicy() {
++            @Override
++            public boolean isCertificateTransparencyVerificationRequired(String hostname) {
++                return false;
++            }
++
++            @Override
++            public CertificateTransparencyVerificationReason
++                    getCertificateTransparencyVerificationReason(String hostname) {
++                return CertificateTransparencyVerificationReason.UNKNOWN;
++            }
++
++            @Override
++            public DomainEncryptionMode getDomainEncryptionMode(String hostname) {
++                return DomainEncryptionMode.UNKNOWN;
++            }
++
++            @Override
++            public boolean isStrictCertVerificationRequired(String hostname) {
++                return true;
++            }
++
++            @Override
++            public boolean isStrictCertCrlDomainAllowed(String hostname, String crlHost) {
++                return domainAllowed && "crl.example.com".equals(crlHost);
++            }
++
++            @Override
++            public X509CRL fetchStrictCertCrl(String url) {
++                return crl;
++            }
++        };
++    }
++
++    private static X509Certificate parseCert(String pem) throws Exception {
++        CertificateFactory cf = CertificateFactory.getInstance("X.509");
++        return (X509Certificate) cf.generateCertificate(
++                new ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8)));
++    }
++
++    private static X509CRL parseCrl(String pem) throws Exception {
++        CertificateFactory cf = CertificateFactory.getInstance("X.509");
++        return (X509CRL) cf.generateCRL(
++                new ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8)));
++    }
++}
+diff --git a/nsc/src/android/security/net/config/CrlFetcherClient.java b/nsc/src/android/security/net/config/CrlFetcherClient.java
+new file mode 100644
+index 000000000..dc6daf5b2
+--- /dev/null
++++ b/nsc/src/android/security/net/config/CrlFetcherClient.java
+@@ -0,0 +1,110 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.security.net.config;
++
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.ServiceConnection;
++import android.os.IBinder;
++import android.os.ParcelFileDescriptor;
++import android.security.net.config.crl.ICrlFetcher;
++import android.util.Log;
++
++import java.io.InputStream;
++import java.security.cert.CertificateFactory;
++import java.security.cert.X509CRL;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicReference;
++
++/**
++ * Out-of-band CRL fetcher client binding to the privileged CRL fetch service via {@link
++ * ICrlFetcher}.
++ *
++ * @hide
++ */
++final class CrlFetcherClient {
++    private static final String TAG = "CrlFetcherClient";
++    static final String ACTION_FETCH_CRL = "android.security.net.config.crl.FETCH_CRL";
++    private static final String SERVICE_PACKAGE = "com.android.niap.cert.service";
++    private static final long BIND_TIMEOUT_SECONDS = 5;
++
++    private static volatile Context sContext;
++
++    private CrlFetcherClient() {}
++
++    static void init(Context context) {
++        if (context != null) {
++            Context app = context.getApplicationContext();
++            sContext = (app != null) ? app : context;
++        }
++    }
++
++    static X509CRL fetchCrl(String url) {
++        Context ctx = sContext;
++        if (ctx == null || url == null) {
++            return null;
++        }
++        CountDownLatch latch = new CountDownLatch(1);
++        AtomicReference<ICrlFetcher> ref = new AtomicReference<>();
++        ServiceConnection conn = new ServiceConnection() {
++            @Override
++            public void onServiceConnected(ComponentName name, IBinder binder) {
++                ref.set(ICrlFetcher.Stub.asInterface(binder));
++                latch.countDown();
++            }
++
++            @Override
++            public void onServiceDisconnected(ComponentName name) {
++                ref.set(null);
++            }
++        };
++        Intent intent = new Intent(ACTION_FETCH_CRL);
++        intent.setPackage(SERVICE_PACKAGE);
++        boolean bound = false;
++        try {
++            bound = ctx.bindService(intent, conn, Context.BIND_AUTO_CREATE);
++            if (!bound || !latch.await(BIND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
++                Log.w(TAG, "Timed out binding to CRL fetcher service for " + url);
++                return null;
++            }
++            ICrlFetcher fetcher = ref.get();
++            if (fetcher == null) {
++                return null;
++            }
++            try (ParcelFileDescriptor pfd = fetcher.fetchCrl(url)) {
++                if (pfd == null) {
++                    return null;
++                }
++                try (InputStream is = new ParcelFileDescriptor.AutoCloseInputStream(pfd)) {
++                    return (X509CRL) CertificateFactory.getInstance("X.509").generateCRL(is);
++                }
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "Out-of-band CRL fetch failed for " + url + ": " + e.getMessage());
++            return null;
++        } finally {
++            if (bound) {
++                try {
++                    ctx.unbindService(conn);
++                } catch (Exception ignored) {
++                }
++            }
++        }
++    }
++}
+diff --git a/nsc/src/android/security/net/config/NetworkSecurityConfigProvider.java b/nsc/src/android/security/net/config/NetworkSecurityConfigProvider.java
+index dab9ed6fb..f89f42e7a 100644
+--- a/nsc/src/android/security/net/config/NetworkSecurityConfigProvider.java
++++ b/nsc/src/android/security/net/config/NetworkSecurityConfigProvider.java
+@@ -69,6 +69,11 @@ public final class NetworkSecurityConfigProvider extends Provider {
+                                        + " Provider was installed at position " + pos);
+         }
+         libcore.net.NetworkSecurityPolicy.setInstance(new ConfigNetworkSecurityPolicy(config));
++        if (com.android.org.conscrypt.net.flags.Flags.strictCertProfile()) {
++            CrlFetcherClient.init(context);
++            com.android.org.conscrypt.ConscryptNetworkSecurityPolicy.setStrictCertCrlFetcher(
++                    CrlFetcherClient::fetchCrl);
++        }
+     }
+ 
+     /**
+diff --git a/nsc/src/android/security/net/config/crl/ICrlFetcher.aidl b/nsc/src/android/security/net/config/crl/ICrlFetcher.aidl
+new file mode 100644
+index 000000000..84c85e79e
+--- /dev/null
++++ b/nsc/src/android/security/net/config/crl/ICrlFetcher.aidl
+@@ -0,0 +1,24 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.security.net.config.crl;
++
++import android.os.ParcelFileDescriptor;
++
++/** @hide */
++interface ICrlFetcher {
++    ParcelFileDescriptor fetchCrl(String url);
++}
+diff --git a/platform/src/main/java/org/conscrypt/ConscryptNetworkSecurityPolicy.java b/platform/src/main/java/org/conscrypt/ConscryptNetworkSecurityPolicy.java
+index 897cec9c4..aba4d06e8 100644
+--- a/platform/src/main/java/org/conscrypt/ConscryptNetworkSecurityPolicy.java
++++ b/platform/src/main/java/org/conscrypt/ConscryptNetworkSecurityPolicy.java
+@@ -20,7 +20,9 @@ import org.conscrypt.metrics.CertificateTransparencyVerificationReason;
+ 
+ import java.util.Collections;
+ import java.util.Locale;
++import java.security.cert.X509CRL;
+ import java.util.Set;
++import java.util.function.Function;
+ 
+ import libcore.util.NonNull;
+ import libcore.util.Nullable;
+@@ -36,6 +38,11 @@ public class ConscryptNetworkSecurityPolicy implements NetworkSecurityPolicy {
+     private final boolean strictCertRequired;
+     private final Set<String> crlExactDomains;
+     private final Set<String> crlSubdomains;
++    private static volatile Function<String, X509CRL> sStrictCertCrlFetcher;
++
++    public static void setStrictCertCrlFetcher(@Nullable Function<String, X509CRL> fetcher) {
++        sStrictCertCrlFetcher = fetcher;
++    }
+ 
+     public static ConscryptNetworkSecurityPolicy getDefault() {
+         return new ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy.getInstance());
+@@ -142,4 +149,10 @@ public class ConscryptNetworkSecurityPolicy implements NetworkSecurityPolicy {
+         }
+         return false;
+     }
++
++    @Override
++    public X509CRL fetchStrictCertCrl(String url) {
++        Function<String, X509CRL> fetcher = sStrictCertCrlFetcher;
++        return (fetcher != null && url != null) ? fetcher.apply(url) : null;
++    }
+ }
+diff --git a/repackaged/common/src/main/java/com/android/org/conscrypt/NetworkSecurityPolicy.java b/repackaged/common/src/main/java/com/android/org/conscrypt/NetworkSecurityPolicy.java
+index 0defccb55..0bd74126d 100644
+--- a/repackaged/common/src/main/java/com/android/org/conscrypt/NetworkSecurityPolicy.java
++++ b/repackaged/common/src/main/java/com/android/org/conscrypt/NetworkSecurityPolicy.java
+@@ -41,4 +41,8 @@ public interface NetworkSecurityPolicy {
+     default boolean isStrictCertCrlDomainAllowed(String hostname, String crlHost) {
+         return false;
+     }
++
++    default java.security.cert.X509CRL fetchStrictCertCrl(String url) {
++        return null;
++    }
+ }
+diff --git a/repackaged/common/src/main/java/com/android/org/conscrypt/StrictCertRevocationChecker.java b/repackaged/common/src/main/java/com/android/org/conscrypt/StrictCertRevocationChecker.java
+new file mode 100644
+index 000000000..1fcf10fc1
+--- /dev/null
++++ b/repackaged/common/src/main/java/com/android/org/conscrypt/StrictCertRevocationChecker.java
+@@ -0,0 +1,224 @@
++/* GENERATED SOURCE. DO NOT MODIFY. */
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.org.conscrypt;
++
++import java.net.URI;
++import java.nio.charset.StandardCharsets;
++import java.security.GeneralSecurityException;
++import java.security.cert.CertPathValidatorException;
++import java.security.cert.CertStore;
++import java.security.cert.CollectionCertStoreParameters;
++import java.security.cert.PKIXParameters;
++import java.security.cert.X509CRL;
++import java.security.cert.X509Certificate;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.Date;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++
++/**
++ * Hard-fail CRL revocation checker for the {@code android-strict-cert} profile.
++ *
++ * <p>When a stapled OCSP response is present for the end-entity certificate, Conscrypt's existing
++ * {@code PKIXRevocationChecker} validates it; intermediate CAs (and the end-entity when no staple
++ * is present) are verified against CRLs fetched out-of-band from declared {@code <crl-domains>}.
++ */
++@Internal
++final class StrictCertRevocationChecker {
++    private static final String OID_CDP = "2.5.29.31";
++    private static final int KEY_USAGE_CRL_SIGN = 6;
++
++    private static final Set<String> ALLOWED_CRL_SIG_OIDS = Collections.unmodifiableSet(
++            new HashSet<>(Arrays.asList(
++                    "1.2.840.113549.1.1.12", // sha384WithRSAEncryption
++                    "1.2.840.113549.1.1.13", // sha512WithRSAEncryption
++                    "1.2.840.10045.4.3.3", // ecdsa-with-SHA384
++                    "1.2.840.10045.4.3.4" // ecdsa-with-SHA512
++            )));
++
++    private static final Set<String> SUPPORTED_CRITICAL_CRL_OIDS = Collections.unmodifiableSet(
++            new HashSet<>(Arrays.asList(
++                    "2.5.29.20", // CRL Number
++                    "2.5.29.28", // Issuing Distribution Point
++                    "2.5.29.35" // Authority Key Identifier
++            )));
++
++    private StrictCertRevocationChecker() {}
++
++    static void check(List<X509Certificate> untrustedChain, X509Certificate trustAnchor,
++                      String host, byte[] ocspData, NetworkSecurityPolicy policy,
++                      PKIXParameters params) throws CertPathValidatorException {
++        List<X509CRL> validatedCrls = new ArrayList<>();
++        Date now = new Date();
++        for (int i = 0; i < untrustedChain.size(); i++) {
++            if (i == 0 && ocspData != null) {
++                // Leaf revocation is checked by PKIXRevocationChecker using the stapled OCSP.
++                continue;
++            }
++            X509Certificate cert = untrustedChain.get(i);
++            X509Certificate issuer =
++                    (i + 1 < untrustedChain.size()) ? untrustedChain.get(i + 1) : trustAnchor;
++            X509CRL crl = fetchAndValidateCrl(cert, issuer, host, policy, now);
++            if (crl.isRevoked(cert)) {
++                throw new CertPathValidatorException(
++                        "Strict profile: certificate revoked by CRL: "
++                                + cert.getSubjectX500Principal());
++            }
++            validatedCrls.add(crl);
++        }
++        if (!validatedCrls.isEmpty() && params != null) {
++            try {
++                params.addCertStore(CertStore.getInstance(
++                        "Collection", new CollectionCertStoreParameters(validatedCrls)));
++            } catch (GeneralSecurityException e) {
++                throw new CertPathValidatorException("Strict profile: failed to attach CRL store",
++                                                     e);
++            }
++        }
++    }
++
++    private static X509CRL fetchAndValidateCrl(X509Certificate cert, X509Certificate issuer,
++                                               String host, NetworkSecurityPolicy policy, Date now)
++            throws CertPathValidatorException {
++        List<String> urls = extractCdpUrls(cert);
++        if (urls.isEmpty()) {
++            throw new CertPathValidatorException(
++                    "Strict profile: certificate has no HTTP/HTTPS CRL distribution point: "
++                            + cert.getSubjectX500Principal());
++        }
++        String lastError = "no allowed CRL distribution point";
++        for (String url : urls) {
++            String crlHost;
++            try {
++                crlHost = URI.create(url).getHost();
++            } catch (IllegalArgumentException e) {
++                lastError = "invalid CDP URI: " + url;
++                continue;
++            }
++            if (!policy.isStrictCertCrlDomainAllowed(host, crlHost)) {
++                lastError = "CRL domain not declared in <crl-domains>: " + crlHost;
++                continue;
++            }
++            X509CRL crl = policy.fetchStrictCertCrl(url);
++            if (crl == null) {
++                lastError = "unreachable or invalid CRL at " + url;
++                continue;
++            }
++            validateCrl(crl, issuer, now);
++            return crl;
++        }
++        throw new CertPathValidatorException(
++                "Strict profile: revocation status unavailable for "
++                        + cert.getSubjectX500Principal() + " (" + lastError + ")");
++    }
++
++    static void validateCrl(X509CRL crl, X509Certificate issuer, Date now)
++            throws CertPathValidatorException {
++        String sigOid = crl.getSigAlgOID();
++        if (sigOid == null || !ALLOWED_CRL_SIG_OIDS.contains(sigOid)) {
++            throw new CertPathValidatorException(
++                    "Strict profile: CRL signature algorithm not allowed: " + sigOid);
++        }
++        if (!crl.getIssuerX500Principal().equals(issuer.getSubjectX500Principal())) {
++            throw new CertPathValidatorException(
++                    "Strict profile: CRL issuer DN does not match issuer certificate");
++        }
++        boolean[] ku = issuer.getKeyUsage();
++        if (ku == null || ku.length <= KEY_USAGE_CRL_SIGN || !ku[KEY_USAGE_CRL_SIGN]) {
++            throw new CertPathValidatorException(
++                    "Strict profile: CRL issuer certificate missing KeyUsage.cRLSign");
++        }
++        try {
++            crl.verify(issuer.getPublicKey());
++        } catch (GeneralSecurityException e) {
++            throw new CertPathValidatorException("Strict profile: CRL signature verification failed",
++                                                 e);
++        }
++        Date thisUpdate = crl.getThisUpdate();
++        Date nextUpdate = crl.getNextUpdate();
++        if (thisUpdate == null || now.before(thisUpdate)) {
++            throw new CertPathValidatorException("Strict profile: CRL is not yet valid");
++        }
++        if (nextUpdate == null || now.after(nextUpdate)) {
++            throw new CertPathValidatorException("Strict profile: CRL has expired");
++        }
++        Set<String> critOids = crl.getCriticalExtensionOIDs();
++        if (critOids != null) {
++            for (String oid : critOids) {
++                if (!SUPPORTED_CRITICAL_CRL_OIDS.contains(oid)) {
++                    throw new CertPathValidatorException(
++                            "Strict profile: CRL has unsupported critical extension: " + oid);
++                }
++            }
++        }
++    }
++
++    static List<String> extractCdpUrls(X509Certificate cert) {
++        byte[] ext = cert.getExtensionValue(OID_CDP);
++        if (ext == null) {
++            return Collections.emptyList();
++        }
++        List<String> urls = new ArrayList<>();
++        // Extension value is DER OCTET STRING wrapping SEQUENCE OF DistributionPoint.
++        // Traverse constructed DER containers and collect context-specific primitive [6] URIs.
++        collectDerUris(ext, 0, ext.length, urls);
++        return urls;
++    }
++
++    private static void collectDerUris(byte[] data, int offset, int end, List<String> out) {
++        int pos = offset;
++        while (pos < end) {
++            int tag = data[pos++] & 0xFF;
++            if (pos >= end) {
++                return;
++            }
++            int lenByte = data[pos++] & 0xFF;
++            int len;
++            if ((lenByte & 0x80) == 0) {
++                len = lenByte;
++            } else {
++                int numBytes = lenByte & 0x7F;
++                if (numBytes == 0 || numBytes > 4 || pos + numBytes > end) {
++                    return;
++                }
++                len = 0;
++                for (int i = 0; i < numBytes; i++) {
++                    len = (len << 8) | (data[pos++] & 0xFF);
++                }
++            }
++            if (len < 0 || pos + len > end) {
++                return;
++            }
++            if (tag == 0x86) { // GeneralName.uniformResourceIdentifier [6] IMPLICIT IA5String
++                String uri = new String(data, pos, len, StandardCharsets.US_ASCII).trim();
++                String lower = uri.toLowerCase(Locale.US);
++                if (lower.startsWith("http://") || lower.startsWith("https://")) {
++                    out.add(uri);
++                }
++            } else if (tag == 0x04 || (tag & 0x20) != 0) {
++                // OCTET STRING wrapper or constructed tag (SEQUENCE / context-specific [0])
++                collectDerUris(data, pos, pos + len, out);
++            }
++            pos += len;
++        }
++    }
++}
+diff --git a/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java b/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
+index ff51014b8..54afad6ce 100644
+--- a/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
++++ b/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
+@@ -754,6 +754,9 @@ public final class TrustManagerImpl
+                 if (strictCert) {
+                     params.addCertPathChecker(
+                             new StrictCertProfilePKIXCertPathChecker(endPointCert));
++                    StrictCertRevocationChecker.check(
++                            untrustedChain, trustAnchorChain.get(0).getTrustedCert(),
++                            host, ocspData, policy, params);
+                 }
+                 validator.validate(certPath, params);
+             } catch (InvalidAlgorithmParameterException e) {
+diff --git a/repackaged/common/src/test/java/com/android/org/conscrypt/StrictCertRevocationCheckerTest.java b/repackaged/common/src/test/java/com/android/org/conscrypt/StrictCertRevocationCheckerTest.java
+new file mode 100644
+index 000000000..47b1354b7
+--- /dev/null
++++ b/repackaged/common/src/test/java/com/android/org/conscrypt/StrictCertRevocationCheckerTest.java
+@@ -0,0 +1,224 @@
++/* GENERATED SOURCE. DO NOT MODIFY. */
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.org.conscrypt;
++
++import static org.junit.Assert.fail;
++
++import com.android.org.conscrypt.metrics.CertificateTransparencyVerificationReason;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++import java.io.ByteArrayInputStream;
++import java.nio.charset.StandardCharsets;
++import java.security.cert.CertPathValidatorException;
++import java.security.cert.CertificateFactory;
++import java.security.cert.X509CRL;
++import java.security.cert.X509Certificate;
++import java.util.Collections;
++
++@RunWith(JUnit4.class)
++public class StrictCertRevocationCheckerTest {
++    private static final String CA_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIIB1DCCAVqgAwIBAgIUT+UhzxtDQE85cQQd1lo1MoJ2FoIwCgYIKoZIzj0EAwMw\n" +
++            "GTEXMBUGA1UEAwwOU3RyaWN0IFRlc3QgQ0EwHhcNMjYxMjE1MDQzNTE4WhcNMzYx\n" +
++            "MjEyMDQzNTE4WjAZMRcwFQYDVQQDDA5TdHJpY3QgVGVzdCBDQTB2MBAGByqGSM49\n" +
++            "AgEGBSuBBAAiA2IABFaKIadesqIw4oyYiCnKYi0W0IgP4nSZgSgsFjhFTLSjVNMs\n" +
++            "UmFZ6YbBtxIOTeb30B3oiidwShIm8ja1RdDw6tNHBLpzLIF63fDxao70vqPb9p6y\n" +
++            "4zqAWv1z4lU9yJJDfaNjMGEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC\n" +
++            "AQYwHQYDVR0OBBYEFNAz4bV6VDUiat3q20TV/LPLfDmYMB8GA1UdIwQYMBaAFNAz\n" +
++            "4bV6VDUiat3q20TV/LPLfDmYMAoGCCqGSM49BAMDA2gAMGUCMBUz4kaCFD7JBFOE\n" +
++            "gEYcjZqqSYmUwGiUCOzFvx/5JkZDUbUDOp/J+7EtZFVN6f/h6QIxAOnQDrUFzOmv\n" +
++            "V2V+LAYon6iu3FGYMWhEbk4ePAq9xXaHIHXKQUQCQRxR2mtzrrQC/g==\n" +
++            "-----END CERTIFICATE-----\n";
++    private static final String LEAF_PEM =
++            "Certificate:\n" +
++            "    Data:\n" +
++            "        Version: 3 (0x2)\n" +
++            "        Serial Number: 4096 (0x1000)\n" +
++            "        Signature Algorithm: ecdsa-with-SHA384\n" +
++            "        Issuer: CN=Strict Test CA\n" +
++            "        Validity\n" +
++            "            Not Before: Dec 15 04:35:18 2026 GMT\n" +
++            "            Not After : Dec 12 04:35:18 2036 GMT\n" +
++            "        Subject: CN=leaf.example.com\n" +
++            "        Subject Public Key Info:\n" +
++            "            Public Key Algorithm: id-ecPublicKey\n" +
++            "                Public-Key: (384 bit)\n" +
++            "                pub:\n" +
++            "                    04:03:6e:42:f0:b7:a6:fd:2d:b4:41:bd:ba:9d:b0:\n" +
++            "                    44:56:e2:8b:b4:6a:2c:ed:56:30:d9:1a:0b:22:f6:\n" +
++            "                    85:5f:77:e4:a5:79:91:ca:c1:ab:19:87:a1:6c:99:\n" +
++            "                    3a:f1:25:35:3b:60:a9:4f:8e:21:32:7b:d0:5a:01:\n" +
++            "                    28:95:34:d7:de:6a:6b:6c:d9:9b:f5:bf:b9:3b:d0:\n" +
++            "                    54:30:2c:78:d2:58:57:1b:65:f7:c5:75:8c:0c:39:\n" +
++            "                    a4:a1:96:bf:dd:a6:fd\n" +
++            "                ASN1 OID: secp384r1\n" +
++            "                NIST CURVE: P-384\n" +
++            "        X509v3 extensions:\n" +
++            "            X509v3 Basic Constraints: critical\n" +
++            "                CA:FALSE\n" +
++            "            X509v3 Key Usage: critical\n" +
++            "                Digital Signature\n" +
++            "            X509v3 Extended Key Usage: \n" +
++            "                TLS Web Server Authentication\n" +
++            "            X509v3 Subject Key Identifier: \n" +
++            "                C7:00:C9:FD:A5:47:70:32:AA:05:7F:EF:19:5A:75:E3:18:F6:21:EC\n" +
++            "            X509v3 Authority Key Identifier: \n" +
++            "                D0:33:E1:B5:7A:54:35:22:6A:DD:EA:DB:44:D5:FC:B3:CB:7C:39:98\n" +
++            "            X509v3 CRL Distribution Points: \n" +
++            "                Full Name:\n" +
++            "                  URI:http://crl.example.com/ca.crl\n" +
++            "\n" +
++            "    Signature Algorithm: ecdsa-with-SHA384\n" +
++            "    Signature Value:\n" +
++            "        30:66:02:31:00:b0:e2:79:43:4a:69:0f:24:20:9a:4a:c9:25:\n" +
++            "        59:5a:5d:85:9c:84:48:f4:84:fc:f1:9b:ce:69:59:b1:cd:75:\n" +
++            "        0a:89:78:58:dc:e1:da:f1:01:70:cd:22:2e:19:a7:72:4a:02:\n" +
++            "        31:00:ad:20:13:ce:66:cc:45:af:1f:8b:aa:30:3f:43:2e:e7:\n" +
++            "        f2:a4:74:4a:fe:e4:73:76:e8:3c:6d:63:eb:ff:0e:71:f3:ee:\n" +
++            "        23:d7:55:e5:af:dd:4a:c3:2b:8e:dd:d3:fe:fc\n" +
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIICCTCCAY6gAwIBAgICEAAwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOU3RyaWN0\n" +
++            "IFRlc3QgQ0EwHhcNMjYxMjE1MDQzNTE4WhcNMzYxMjEyMDQzNTE4WjAbMRkwFwYD\n" +
++            "VQQDDBBsZWFmLmV4YW1wbGUuY29tMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEA25C\n" +
++            "8Lem/S20Qb26nbBEVuKLtGos7VYw2RoLIvaFX3fkpXmRysGrGYehbJk68SU1O2Cp\n" +
++            "T44hMnvQWgEolTTX3mprbNmb9b+5O9BUMCx40lhXG2X3xXWMDDmkoZa/3ab9o4Gm\n" +
++            "MIGjMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsG\n" +
++            "AQUFBwMBMB0GA1UdDgQWBBTHAMn9pUdwMqoFf+8ZWnXjGPYh7DAfBgNVHSMEGDAW\n" +
++            "gBTQM+G1elQ1Imrd6ttE1fyzy3w5mDAuBgNVHR8EJzAlMCOgIaAfhh1odHRwOi8v\n" +
++            "Y3JsLmV4YW1wbGUuY29tL2NhLmNybDAKBggqhkjOPQQDAwNpADBmAjEAsOJ5Q0pp\n" +
++            "DyQgmkrJJVlaXYWchEj0hPzxm85pWbHNdQqJeFjc4drxAXDNIi4Zp3JKAjEArSAT\n" +
++            "zmbMRa8fi6owP0Mu5/KkdEr+5HN26DxtY+v/DnHz7iPXVeWv3UrDK47d0/78\n" +
++            "-----END CERTIFICATE-----\n";
++    private static final String GOOD_CRL_PEM =
++            "-----BEGIN X509 CRL-----\n" +
++            "MIHQMFgCAQEwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOU3RyaWN0IFRlc3QgQ0EX\n" +
++            "DTI2MTIxNTA0MzUxOFoXDTI3MTIxNTA0MzUxOFqgDjAMMAoGA1UdFAQDAgEBMAoG\n" +
++            "CCqGSM49BAMDA2gAMGUCMFHnKEZMErT9tZrE/wphkhlI3bNGAt/pykWw1wpJoJOT\n" +
++            "xx1NloM+gpzIIjDRCLRHWwIxAI4pmAgRkkR9E7tsLgN7DFOKR5A8dqbmUOfN8FuK\n" +
++            "10/FBRKFNCzsY12pcIB5G73BGQ==\n" +
++            "-----END X509 CRL-----\n";
++    private static final String SHA256_CRL_PEM =
++            "-----BEGIN X509 CRL-----\n" +
++            "MIHQMFgCAQEwCgYIKoZIzj0EAwIwGTEXMBUGA1UEAwwOU3RyaWN0IFRlc3QgQ0EX\n" +
++            "DTI2MTIxNTA0MzUxOFoXDTI3MTIxNTA0MzUxOFqgDjAMMAoGA1UdFAQDAgECMAoG\n" +
++            "CCqGSM49BAMCA2gAMGUCMQCYQZcP9i6WMPck1wXcbTegXwbZME/CITSaJv9O1DV+\n" +
++            "OISkYCZNfiscUtz6lnSEUmICMDST5r3chxcla7Kf1I8ClB5LgL2Z3GQjhHJsPWVg\n" +
++            "xWXpfOcvkW3i+cfclbdiFSjmAA==\n" +
++            "-----END X509 CRL-----\n";
++    private static final String REVOKED_CRL_PEM =
++            "-----BEGIN X509 CRL-----\n" +
++            "MIHnMG8CAQEwCgYIKoZIzj0EAwMwGTEXMBUGA1UEAwwOU3RyaWN0IFRlc3QgQ0EX\n" +
++            "DTI2MTIxNTA0MzUxOFoXDTI3MTIxNTA0MzUxOFowFTATAgIQABcNMjYxMjE1MDQz\n" +
++            "NTE4WqAOMAwwCgYDVR0UBAMCAQMwCgYIKoZIzj0EAwMDaAAwZQIxANr83Ukn9DF3\n" +
++            "TOaThLSZbXDNNZ+yDUTjvbqdDjIZkHgX9+wAk83TT1PldyDE7P7l+AIwc/kKS0z3\n" +
++            "h1fP/0vg7ZNp1DjXYVDz/jvQfCarncQXZDm64bhlKOakebxvrIfllWyw\n" +
++            "-----END X509 CRL-----\n";
++
++    @Test
++    public void testGoodCrlPasses() throws Exception {
++        X509Certificate ca = parseCert(CA_PEM);
++        X509Certificate leaf = parseCert(LEAF_PEM);
++        X509CRL goodCrl = parseCrl(GOOD_CRL_PEM);
++        StrictCertRevocationChecker.check(
++                Collections.singletonList(leaf), ca, "leaf.example.com", null,
++                fakePolicy(true, goodCrl), null);
++    }
++
++    @Test
++    public void testRevokedCrlFails() throws Exception {
++        assertCheckFails(true, parseCrl(REVOKED_CRL_PEM));
++    }
++
++    @Test
++    public void testSha256CrlFails() throws Exception {
++        assertCheckFails(true, parseCrl(SHA256_CRL_PEM));
++    }
++
++    @Test
++    public void testUndeclaredCrlDomainFails() throws Exception {
++        assertCheckFails(false, parseCrl(GOOD_CRL_PEM));
++    }
++
++    @Test
++    public void testUnreachableCrlFails() throws Exception {
++        assertCheckFails(true, null);
++    }
++
++    private static void assertCheckFails(boolean domainAllowed, X509CRL crl) throws Exception {
++        X509Certificate ca = parseCert(CA_PEM);
++        X509Certificate leaf = parseCert(LEAF_PEM);
++        try {
++            StrictCertRevocationChecker.check(
++                    Collections.singletonList(leaf), ca, "leaf.example.com", null,
++                    fakePolicy(domainAllowed, crl), null);
++            fail("Expected CertPathValidatorException");
++        } catch (CertPathValidatorException expected) {
++            // Expected.
++        }
++    }
++
++    private static NetworkSecurityPolicy fakePolicy(boolean domainAllowed, X509CRL crl) {
++        return new NetworkSecurityPolicy() {
++            @Override
++            public boolean isCertificateTransparencyVerificationRequired(String hostname) {
++                return false;
++            }
++
++            @Override
++            public CertificateTransparencyVerificationReason
++                    getCertificateTransparencyVerificationReason(String hostname) {
++                return CertificateTransparencyVerificationReason.UNKNOWN;
++            }
++
++            @Override
++            public DomainEncryptionMode getDomainEncryptionMode(String hostname) {
++                return DomainEncryptionMode.UNKNOWN;
++            }
++
++            @Override
++            public boolean isStrictCertVerificationRequired(String hostname) {
++                return true;
++            }
++
++            @Override
++            public boolean isStrictCertCrlDomainAllowed(String hostname, String crlHost) {
++                return domainAllowed && "crl.example.com".equals(crlHost);
++            }
++
++            @Override
++            public X509CRL fetchStrictCertCrl(String url) {
++                return crl;
++            }
++        };
++    }
++
++    private static X509Certificate parseCert(String pem) throws Exception {
++        CertificateFactory cf = CertificateFactory.getInstance("X.509");
++        return (X509Certificate) cf.generateCertificate(
++                new ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8)));
++    }
++
++    private static X509CRL parseCrl(String pem) throws Exception {
++        CertificateFactory cf = CertificateFactory.getInstance("X.509");
++        return (X509CRL) cf.generateCRL(
++                new ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8)));
++    }
++}
+diff --git a/repackaged/platform/src/main/java/com/android/org/conscrypt/ConscryptNetworkSecurityPolicy.java b/repackaged/platform/src/main/java/com/android/org/conscrypt/ConscryptNetworkSecurityPolicy.java
+index 616e623a0..f3ef84937 100644
+--- a/repackaged/platform/src/main/java/com/android/org/conscrypt/ConscryptNetworkSecurityPolicy.java
++++ b/repackaged/platform/src/main/java/com/android/org/conscrypt/ConscryptNetworkSecurityPolicy.java
+@@ -21,7 +21,9 @@ import com.android.org.conscrypt.metrics.CertificateTransparencyVerificationReas
+ 
+ import java.util.Collections;
+ import java.util.Locale;
++import java.security.cert.X509CRL;
+ import java.util.Set;
++import java.util.function.Function;
+ 
+ import libcore.util.NonNull;
+ import libcore.util.Nullable;
+@@ -41,6 +43,14 @@ public class ConscryptNetworkSecurityPolicy implements NetworkSecurityPolicy {
+     private final boolean strictCertRequired;
+     private final Set<String> crlExactDomains;
+     private final Set<String> crlSubdomains;
++    private static volatile Function<String, X509CRL> sStrictCertCrlFetcher;
++
++    @android.annotation.FlaggedApi(
++            com.android.org.conscrypt.net.flags.Flags.FLAG_STRICT_CERT_PROFILE)
++    @libcore.api.CorePlatformApi(status = libcore.api.CorePlatformApi.Status.STABLE)
++    public static void setStrictCertCrlFetcher(@Nullable Function<String, X509CRL> fetcher) {
++        sStrictCertCrlFetcher = fetcher;
++    }
+ 
+     public static ConscryptNetworkSecurityPolicy getDefault() {
+         return new ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy.getInstance());
+@@ -153,4 +163,10 @@ public class ConscryptNetworkSecurityPolicy implements NetworkSecurityPolicy {
+         }
+         return false;
+     }
++
++    @Override
++    public X509CRL fetchStrictCertCrl(String url) {
++        Function<String, X509CRL> fetcher = sStrictCertCrlFetcher;
++        return (fetcher != null && url != null) ? fetcher.apply(url) : null;
++    }
+ }
+diff --git a/srcgen/flagged-api.json b/srcgen/flagged-api.json
+index 9e56b5ebe..c2f428b8e 100644
+--- a/srcgen/flagged-api.json
++++ b/srcgen/flagged-api.json
+@@ -51,6 +51,10 @@
+     "@location": "method:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy#ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy,boolean,Set<String>,Set<String>)",
+     "value": "com.android.org.conscrypt.net.flags.Flags.FLAG_STRICT_CERT_PROFILE"
+   },
++  {
++    "@location": "method:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy#setStrictCertCrlFetcher(Function<String,X509CRL>)",
++    "value": "com.android.org.conscrypt.net.flags.Flags.FLAG_STRICT_CERT_PROFILE"
++  },
+   {
+     "@location": "type:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy",
+     "value": "com.android.org.conscrypt.net.flags.Flags.FLAG_CERTIFICATE_TRANSPARENCY_DEFAULT_ENABLED"
+diff --git a/srcgen/stable-core-platform-api.txt b/srcgen/stable-core-platform-api.txt
+index f91c8ae8f..1b66c8292 100644
+--- a/srcgen/stable-core-platform-api.txt
++++ b/srcgen/stable-core-platform-api.txt
+@@ -2,6 +2,7 @@ method:com.android.org.conscrypt.ClientSessionContext#setPersistentCache(SSLClie
+ method:com.android.org.conscrypt.Conscrypt#getDefaultX509TrustManager()
+ method:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy#ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy)
+ method:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy#ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy,boolean,Set<String>,Set<String>)
++method:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy#setStrictCertCrlFetcher(Function<String,X509CRL>)
+ method:com.android.org.conscrypt.ConscryptX509TrustManager#checkServerTrusted(X509Certificate[],String,String)
+ method:com.android.org.conscrypt.ConscryptX509TrustManager#checkServerTrusted(X509Certificate[],byte[],byte[],String,String)
+ method:com.android.org.conscrypt.FileClientSessionCache#usingDirectory(File)
+-- 
+2.56.1.987.g2ec0ab4260-goog
+

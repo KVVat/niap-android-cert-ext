@@ -1,0 +1,271 @@
+From d2cad079d813ae004cedae9beb8207c1c8e47878 Mon Sep 17 00:00:00 2001
+From: Koki Watanabe <wkouki@google.com>
+Date: Tue, 15 Dec 2026 04:26:46 +0000
+Subject: [PATCH 2/4] Conscrypt: add strict chain strength check for
+ android-strict-cert
+
+Change-Id: I65d590c10a51a68b62ed67b9b6f30eff90d5ec25
+---
+ .../org/conscrypt/ChainStrengthAnalyzer.java  | 53 +++++++++++++++++++
+ .../java/org/conscrypt/TrustManagerImpl.java  |  6 ++-
+ .../conscrypt/ChainStrengthAnalyzerTest.java  | 29 ++++++++++
+ .../org/conscrypt/ChainStrengthAnalyzer.java  | 53 +++++++++++++++++++
+ .../org/conscrypt/TrustManagerImpl.java       |  6 ++-
+ .../conscrypt/ChainStrengthAnalyzerTest.java  | 29 ++++++++++
+ 6 files changed, 174 insertions(+), 2 deletions(-)
+
+diff --git a/common/src/main/java/org/conscrypt/ChainStrengthAnalyzer.java b/common/src/main/java/org/conscrypt/ChainStrengthAnalyzer.java
+index 68a5cf7fe..294b17c7a 100644
+--- a/common/src/main/java/org/conscrypt/ChainStrengthAnalyzer.java
++++ b/common/src/main/java/org/conscrypt/ChainStrengthAnalyzer.java
+@@ -35,6 +35,15 @@ public final class ChainStrengthAnalyzer {
+     private static final int MIN_DSA_P_LEN_BITS = 1024;
+     private static final int MIN_DSA_Q_LEN_BITS = 160;
+ 
++    private static final int MIN_STRICT_RSA_MODULUS_LEN_BITS = 3072;
++
++    private static final String[] STRICT_SIGNATURE_ALGORITHM_OID_ALLOWLIST = {
++            "1.2.840.113549.1.1.12", // sha384WithRSAEncryption
++            "1.2.840.113549.1.1.13", // sha512WithRSAEncryption
++            "1.2.840.10045.4.3.3", // ecdsa-with-SHA384
++            "1.2.840.10045.4.3.4", // ecdsa-with-SHA512
++    };
++
+     private static final String[] SIGNATURE_ALGORITHM_OID_BLACKLIST = {
+             "1.2.840.113549.1.1.2", // md2WithRSAEncryption
+             "1.2.840.113549.1.1.3", // md4WithRSAEncryption
+@@ -66,6 +75,50 @@ public final class ChainStrengthAnalyzer {
+         }
+     }
+ 
++    public static final void checkStrict(List<X509Certificate> chain) throws CertificateException {
++        for (X509Certificate cert : chain) {
++            try {
++                checkCertStrict(cert);
++            } catch (CertificateException e) {
++                throw new CertificateException(
++                        "Unacceptable certificate for strict profile: "
++                                + cert.getSubjectX500Principal(),
++                        e);
++            }
++        }
++    }
++
++    public static final void checkCertStrict(X509Certificate cert) throws CertificateException {
++        Object pubkey = cert.getPublicKey();
++        if (pubkey instanceof RSAPublicKey) {
++            int modulusLength = ((RSAPublicKey) pubkey).getModulus().bitLength();
++            if (modulusLength < MIN_STRICT_RSA_MODULUS_LEN_BITS) {
++                throw new CertificateException("Strict profile requires RSA modulus >= "
++                                               + MIN_STRICT_RSA_MODULUS_LEN_BITS
++                                               + " bits, got " + modulusLength);
++            }
++        } else if (pubkey instanceof ECPublicKey) {
++            int fieldSizeBits =
++                    ((ECPublicKey) pubkey).getParams().getCurve().getField().getFieldSize();
++            if (fieldSizeBits != 384 && fieldSizeBits != 521) {
++                throw new CertificateException(
++                        "Strict profile requires EC P-384 or P-521, got " + fieldSizeBits
++                                + " bits");
++            }
++        } else {
++            throw new CertificateException("Strict profile rejects key class "
++                                           + pubkey.getClass().getName());
++        }
++        String oid = cert.getSigAlgOID();
++        for (String allowed : STRICT_SIGNATURE_ALGORITHM_OID_ALLOWLIST) {
++            if (allowed.equals(oid)) {
++                return;
++            }
++        }
++        throw new CertificateException(
++                "Strict profile requires SHA-384 or SHA-512 signature, got OID " + oid);
++    }
++
+     public static final void checkCert(X509Certificate cert) throws CertificateException {
+         checkKeyLength(cert);
+         checkSignatureAlgorithm(cert);
+diff --git a/common/src/main/java/org/conscrypt/TrustManagerImpl.java b/common/src/main/java/org/conscrypt/TrustManagerImpl.java
+index a27be975a..cb176357b 100644
+--- a/common/src/main/java/org/conscrypt/TrustManagerImpl.java
++++ b/common/src/main/java/org/conscrypt/TrustManagerImpl.java
+@@ -707,7 +707,11 @@ public final class TrustManagerImpl
+             final boolean strictCert = !clientAuth && host != null && policy != null
+                     && policy.isStrictCertVerificationRequired(host);
+ 
+-            ChainStrengthAnalyzer.check(untrustedChain);
++            if (strictCert) {
++                ChainStrengthAnalyzer.checkStrict(untrustedChain);
++            } else {
++                ChainStrengthAnalyzer.check(untrustedChain);
++            }
+ 
+             // Validate the untrusted part of the chain
+             try {
+diff --git a/common/src/test/java/org/conscrypt/ChainStrengthAnalyzerTest.java b/common/src/test/java/org/conscrypt/ChainStrengthAnalyzerTest.java
+index 82662138a..6c84e8301 100644
+--- a/common/src/test/java/org/conscrypt/ChainStrengthAnalyzerTest.java
++++ b/common/src/test/java/org/conscrypt/ChainStrengthAnalyzerTest.java
+@@ -362,4 +362,33 @@ public class ChainStrengthAnalyzerTest {
+         InputStream pemInput = new ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8));
+         return (X509Certificate) cf.generateCertificate(pemInput);
+     }
++
++    private static final String STRICT_P384_SHA384_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIIBvTCCAUSgAwIBAgIUZvxRqTH6hbtsUnDbYC4bQYcyH4EwCgYIKoZIzj0EAwMw\n" +
++            "FjEUMBIGA1UEAwwLc3RyaWN0LXAzODQwHhcNMjYxMjE1MDQyNDU2WhcNMzYxMjEy\n" +
++            "MDQyNDU2WjAWMRQwEgYDVQQDDAtzdHJpY3QtcDM4NDB2MBAGByqGSM49AgEGBSuB\n" +
++            "BAAiA2IABOSKD5VSo8jbgP7+0nVp4hR6dmPl6/2qT5TBlCm9GTLu6Rwxs2bqWxhp\n" +
++            "0XOAh9OGWx96qOXBNkka3ig9YZuz9JY/sG2zyGVXQP1ePZsIRnCKAr3bj92PWri/\n" +
++            "cAu8xjK+QqNTMFEwHQYDVR0OBBYEFL8LmVfEFdvB3pUPqSo3LLu8sjmPMB8GA1Ud\n" +
++            "IwQYMBaAFL8LmVfEFdvB3pUPqSo3LLu8sjmPMA8GA1UdEwEB/wQFMAMBAf8wCgYI\n" +
++            "KoZIzj0EAwMDZwAwZAIwdXZZe4eEb/G5Ebl9JFxTh7nec0rJgi3jLMa19FQI/n1r\n" +
++            "pEeO6rB9VTgbwYa5YAEIAjB/HJOPlFDZhw5PI8LawHDxq+kLMHsmtPVEAGmmOXKp\n" +
++            "pJCN+Aow4642roVBaGTHOZM=\n" +
++            "-----END CERTIFICATE-----\n";
++
++    @Test
++    public void testStrictChainStrength() throws Exception {
++        ChainStrengthAnalyzer.checkStrict(
++                java.util.Collections.singletonList(createCert(STRICT_P384_SHA384_PEM)));
++        for (String weakPem : new String[] {GOOD_RSA_PEM, GOOD_ECDSA_PEM, GOOD_DSA_PEM}) {
++            try {
++                ChainStrengthAnalyzer.checkStrict(
++                        java.util.Collections.singletonList(createCert(weakPem)));
++                fail("Strict profile must reject weak cert");
++            } catch (CertificateException expected) {
++                // Expected.
++            }
++        }
++    }
+ }
+diff --git a/repackaged/common/src/main/java/com/android/org/conscrypt/ChainStrengthAnalyzer.java b/repackaged/common/src/main/java/com/android/org/conscrypt/ChainStrengthAnalyzer.java
+index 85c12a426..50b54d423 100644
+--- a/repackaged/common/src/main/java/com/android/org/conscrypt/ChainStrengthAnalyzer.java
++++ b/repackaged/common/src/main/java/com/android/org/conscrypt/ChainStrengthAnalyzer.java
+@@ -37,6 +37,15 @@ public final class ChainStrengthAnalyzer {
+     private static final int MIN_DSA_P_LEN_BITS = 1024;
+     private static final int MIN_DSA_Q_LEN_BITS = 160;
+ 
++    private static final int MIN_STRICT_RSA_MODULUS_LEN_BITS = 3072;
++
++    private static final String[] STRICT_SIGNATURE_ALGORITHM_OID_ALLOWLIST = {
++            "1.2.840.113549.1.1.12", // sha384WithRSAEncryption
++            "1.2.840.113549.1.1.13", // sha512WithRSAEncryption
++            "1.2.840.10045.4.3.3", // ecdsa-with-SHA384
++            "1.2.840.10045.4.3.4", // ecdsa-with-SHA512
++    };
++
+     private static final String[] SIGNATURE_ALGORITHM_OID_BLACKLIST = {
+             "1.2.840.113549.1.1.2", // md2WithRSAEncryption
+             "1.2.840.113549.1.1.3", // md4WithRSAEncryption
+@@ -68,6 +77,50 @@ public final class ChainStrengthAnalyzer {
+         }
+     }
+ 
++    public static final void checkStrict(List<X509Certificate> chain) throws CertificateException {
++        for (X509Certificate cert : chain) {
++            try {
++                checkCertStrict(cert);
++            } catch (CertificateException e) {
++                throw new CertificateException(
++                        "Unacceptable certificate for strict profile: "
++                                + cert.getSubjectX500Principal(),
++                        e);
++            }
++        }
++    }
++
++    public static final void checkCertStrict(X509Certificate cert) throws CertificateException {
++        Object pubkey = cert.getPublicKey();
++        if (pubkey instanceof RSAPublicKey) {
++            int modulusLength = ((RSAPublicKey) pubkey).getModulus().bitLength();
++            if (modulusLength < MIN_STRICT_RSA_MODULUS_LEN_BITS) {
++                throw new CertificateException("Strict profile requires RSA modulus >= "
++                                               + MIN_STRICT_RSA_MODULUS_LEN_BITS
++                                               + " bits, got " + modulusLength);
++            }
++        } else if (pubkey instanceof ECPublicKey) {
++            int fieldSizeBits =
++                    ((ECPublicKey) pubkey).getParams().getCurve().getField().getFieldSize();
++            if (fieldSizeBits != 384 && fieldSizeBits != 521) {
++                throw new CertificateException(
++                        "Strict profile requires EC P-384 or P-521, got " + fieldSizeBits
++                                + " bits");
++            }
++        } else {
++            throw new CertificateException("Strict profile rejects key class "
++                                           + pubkey.getClass().getName());
++        }
++        String oid = cert.getSigAlgOID();
++        for (String allowed : STRICT_SIGNATURE_ALGORITHM_OID_ALLOWLIST) {
++            if (allowed.equals(oid)) {
++                return;
++            }
++        }
++        throw new CertificateException(
++                "Strict profile requires SHA-384 or SHA-512 signature, got OID " + oid);
++    }
++
+     public static final void checkCert(X509Certificate cert) throws CertificateException {
+         checkKeyLength(cert);
+         checkSignatureAlgorithm(cert);
+diff --git a/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java b/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
+index 61d439899..46806bb97 100644
+--- a/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
++++ b/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
+@@ -734,7 +734,11 @@ public final class TrustManagerImpl
+             final boolean strictCert = !clientAuth && host != null && policy != null
+                     && policy.isStrictCertVerificationRequired(host);
+ 
+-            ChainStrengthAnalyzer.check(untrustedChain);
++            if (strictCert) {
++                ChainStrengthAnalyzer.checkStrict(untrustedChain);
++            } else {
++                ChainStrengthAnalyzer.check(untrustedChain);
++            }
+ 
+             // Validate the untrusted part of the chain
+             try {
+diff --git a/repackaged/common/src/test/java/com/android/org/conscrypt/ChainStrengthAnalyzerTest.java b/repackaged/common/src/test/java/com/android/org/conscrypt/ChainStrengthAnalyzerTest.java
+index 0927adb26..b210353f9 100644
+--- a/repackaged/common/src/test/java/com/android/org/conscrypt/ChainStrengthAnalyzerTest.java
++++ b/repackaged/common/src/test/java/com/android/org/conscrypt/ChainStrengthAnalyzerTest.java
+@@ -366,4 +366,33 @@ public class ChainStrengthAnalyzerTest {
+         InputStream pemInput = new ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8));
+         return (X509Certificate) cf.generateCertificate(pemInput);
+     }
++
++    private static final String STRICT_P384_SHA384_PEM =
++            "-----BEGIN CERTIFICATE-----\n" +
++            "MIIBvTCCAUSgAwIBAgIUZvxRqTH6hbtsUnDbYC4bQYcyH4EwCgYIKoZIzj0EAwMw\n" +
++            "FjEUMBIGA1UEAwwLc3RyaWN0LXAzODQwHhcNMjYxMjE1MDQyNDU2WhcNMzYxMjEy\n" +
++            "MDQyNDU2WjAWMRQwEgYDVQQDDAtzdHJpY3QtcDM4NDB2MBAGByqGSM49AgEGBSuB\n" +
++            "BAAiA2IABOSKD5VSo8jbgP7+0nVp4hR6dmPl6/2qT5TBlCm9GTLu6Rwxs2bqWxhp\n" +
++            "0XOAh9OGWx96qOXBNkka3ig9YZuz9JY/sG2zyGVXQP1ePZsIRnCKAr3bj92PWri/\n" +
++            "cAu8xjK+QqNTMFEwHQYDVR0OBBYEFL8LmVfEFdvB3pUPqSo3LLu8sjmPMB8GA1Ud\n" +
++            "IwQYMBaAFL8LmVfEFdvB3pUPqSo3LLu8sjmPMA8GA1UdEwEB/wQFMAMBAf8wCgYI\n" +
++            "KoZIzj0EAwMDZwAwZAIwdXZZe4eEb/G5Ebl9JFxTh7nec0rJgi3jLMa19FQI/n1r\n" +
++            "pEeO6rB9VTgbwYa5YAEIAjB/HJOPlFDZhw5PI8LawHDxq+kLMHsmtPVEAGmmOXKp\n" +
++            "pJCN+Aow4642roVBaGTHOZM=\n" +
++            "-----END CERTIFICATE-----\n";
++
++    @Test
++    public void testStrictChainStrength() throws Exception {
++        ChainStrengthAnalyzer.checkStrict(
++                java.util.Collections.singletonList(createCert(STRICT_P384_SHA384_PEM)));
++        for (String weakPem : new String[] {GOOD_RSA_PEM, GOOD_ECDSA_PEM, GOOD_DSA_PEM}) {
++            try {
++                ChainStrengthAnalyzer.checkStrict(
++                        java.util.Collections.singletonList(createCert(weakPem)));
++                fail("Strict profile must reject weak cert");
++            } catch (CertificateException expected) {
++                // Expected.
++            }
++        }
++    }
+ }
+-- 
+2.56.1.987.g2ec0ab4260-goog
+

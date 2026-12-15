@@ -14,8 +14,10 @@ By default, Android's core security provider (**Conscrypt**) is optimized for ge
 This framework addresses these gaps through a dual-mode integration architecture:
 
 1. **OS-Level Platform Integration (Preferred / Custom OS)**:
-   * By applying the platform patches provided in the [poc_patch_for_26q2/](file:///usr/local/google/home/wkouki/AndroidStudioProjects/niap-android-cert-ext/poc_patch_for_26q2/) directory to AOSP 26Q2, the validation constraints and client EST certificate selection/signing are handled **automatically and transparently by the Android OS** (Conscrypt).
-   * Third-party applications simply configure the `<security-profile name="niap-strict">` and `<est-server>` parameters in their standard `network-security-config.xml`. Zero source code changes or SDK integrations are needed.
+   * By applying the minimal Conscrypt-only patch series in `poc_patch_strict_cert/` (branch `feature/strict-cert-nsc`, 4 small aconfig-gated CLs) to the Android 26Q2 platform source tree, strict X.509 chain strength, profile rules, and hard-fail OCSP/CRL revocation are handled **automatically and transparently by the Android OS** (Conscrypt).
+   * Third-party applications simply declare `<security-profile name="android-strict-cert"/>` and `<crl-domains>` in their standard `network_security_config.xml` — zero `cert-lib` dependency or application code changes required.
+   * EST client certificate enrollment is split onto a separate branch (`feature/est-enrollment`, `poc_patch_est/`) applying cleanly on top of `feature/strict-cert-nsc`.
+   * Run `tools/tls-lab-repro/run_os_matrix.sh` against a flashed device (with `cert-manager-system` providing `CrlFetcherService`) to verify all 13 OS-level scenarios using `strict-browser-app` (which has no `cert-lib` dependency).
 2. **App-Level Fallback Library (`cert-lib` / Stock OS)**:
    * When deploying on standard, uncustomized Android devices (where modifying the OS/APEX is not possible), apps can bundle the `cert-lib` client library.
    * `cert-lib` manually implements the same strict validation criteria and provides standard JSSE wrappers (`NiapKeyManager`, `NiapX509TrustManager`) to enforce the rules and route signing operations.

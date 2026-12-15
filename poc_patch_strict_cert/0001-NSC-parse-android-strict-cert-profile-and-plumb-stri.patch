@@ -1,0 +1,610 @@
+From 4c22997bc3374ad2b18874372d95a2fe63c4cbe3 Mon Sep 17 00:00:00 2001
+From: Koki Watanabe <wkouki@google.com>
+Date: Tue, 15 Dec 2026 04:24:35 +0000
+Subject: [PATCH 1/4] NSC: parse android-strict-cert profile and plumb
+ strict-cert policy flag
+
+Change-Id: Iaf065ee08969d788ea0530e22cdc8852ba34974b
+---
+ api/platform/current.txt                      |  1 +
+ .../org/conscrypt/NetworkSecurityPolicy.java  |  8 ++
+ .../java/org/conscrypt/TrustManagerImpl.java  |  3 +
+ networksecurity.aconfig                       |  9 ++
+ .../net/config/ApplicationConfig.java         |  5 ++
+ .../net/config/CertificatesEntryRef.java      |  4 +
+ .../net/config/NetworkSecurityConfig.java     | 87 ++++++++++++++++++-
+ .../config/NetworkSecurityTrustManager.java   |  5 ++
+ .../security/net/config/XmlConfigSource.java  | 43 +++++++++
+ .../config/NetworkSecurityConfigTests.java    | 27 ++++++
+ .../ConscryptNetworkSecurityPolicy.java       | 45 ++++++++++
+ .../org/conscrypt/NetworkSecurityPolicy.java  |  8 ++
+ .../org/conscrypt/TrustManagerImpl.java       |  3 +
+ .../ConscryptNetworkSecurityPolicy.java       | 48 ++++++++++
+ srcgen/flagged-api.json                       |  4 +
+ srcgen/stable-core-platform-api.txt           |  1 +
+ 16 files changed, 297 insertions(+), 4 deletions(-)
+
+diff --git a/api/platform/current.txt b/api/platform/current.txt
+index a57e8ddaf..a5fb383fc 100644
+--- a/api/platform/current.txt
++++ b/api/platform/current.txt
+@@ -58,6 +58,7 @@ package com.android.org.conscrypt {
+ 
+   @FlaggedApi("com.android.org.conscrypt.net.flags.certificate_transparency_default_enabled") public class ConscryptNetworkSecurityPolicy {
+     ctor @FlaggedApi("com.android.org.conscrypt.net.flags.certificate_transparency_default_enabled") public ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy);
++    ctor @FlaggedApi("com.android.org.conscrypt.net.flags.strict_cert_profile") public ConscryptNetworkSecurityPolicy(@NonNull libcore.net.NetworkSecurityPolicy, boolean, @Nullable java.util.Set<String>, @Nullable java.util.Set<String>);
+   }
+ 
+   @FlaggedApi("com.android.org.conscrypt.net.flags.conscryptx509trustmanager") public interface ConscryptX509TrustManager {
+diff --git a/common/src/main/java/org/conscrypt/NetworkSecurityPolicy.java b/common/src/main/java/org/conscrypt/NetworkSecurityPolicy.java
+index 499c5eda0..5c19289f2 100644
+--- a/common/src/main/java/org/conscrypt/NetworkSecurityPolicy.java
++++ b/common/src/main/java/org/conscrypt/NetworkSecurityPolicy.java
+@@ -31,4 +31,12 @@ public interface NetworkSecurityPolicy {
+             String hostname);
+ 
+     DomainEncryptionMode getDomainEncryptionMode(String hostname);
++
++    default boolean isStrictCertVerificationRequired(String hostname) {
++        return false;
++    }
++
++    default boolean isStrictCertCrlDomainAllowed(String hostname, String crlHost) {
++        return false;
++    }
+ }
+diff --git a/common/src/main/java/org/conscrypt/TrustManagerImpl.java b/common/src/main/java/org/conscrypt/TrustManagerImpl.java
+index ab235fe3a..a27be975a 100644
+--- a/common/src/main/java/org/conscrypt/TrustManagerImpl.java
++++ b/common/src/main/java/org/conscrypt/TrustManagerImpl.java
+@@ -704,6 +704,9 @@ public final class TrustManagerImpl
+                 return wholeChain;
+             }
+ 
++            final boolean strictCert = !clientAuth && host != null && policy != null
++                    && policy.isStrictCertVerificationRequired(host);
++
+             ChainStrengthAnalyzer.check(untrustedChain);
+ 
+             // Validate the untrusted part of the chain
+diff --git a/networksecurity.aconfig b/networksecurity.aconfig
+index 96782bd47..edc6f92c2 100644
+--- a/networksecurity.aconfig
++++ b/networksecurity.aconfig
+@@ -67,3 +67,12 @@ flag {
+     bug: "456392970"
+     is_fixed_read_only: true
+ }
++
++flag {
++    namespace: "network_security"
++    name: "strict_cert_profile"
++    description: "This flag controls whether NetworkSecurityConfig supports the android-strict-cert security profile"
++    bug: "450136572"
++    is_fixed_read_only: true
++    is_exported: true
++}
+diff --git a/nsc/src/android/security/net/config/ApplicationConfig.java b/nsc/src/android/security/net/config/ApplicationConfig.java
+index 581ec1842..43e88d13d 100644
+--- a/nsc/src/android/security/net/config/ApplicationConfig.java
++++ b/nsc/src/android/security/net/config/ApplicationConfig.java
+@@ -279,6 +279,11 @@ public final class ApplicationConfig {
+         }
+     }
+ 
++    /** @hide */
++    public boolean isStrictCertVerificationRequired(String hostname) {
++        return getConfigForHostname(hostname).isStrictCertProfileEnabled();
++    }
++
+     private void ensureInitialized() {
+         synchronized (mLock) {
+             if (mInitialized) {
+diff --git a/nsc/src/android/security/net/config/CertificatesEntryRef.java b/nsc/src/android/security/net/config/CertificatesEntryRef.java
+index 7144aecf7..b429725fd 100644
+--- a/nsc/src/android/security/net/config/CertificatesEntryRef.java
++++ b/nsc/src/android/security/net/config/CertificatesEntryRef.java
+@@ -42,6 +42,10 @@ public final class CertificatesEntryRef {
+         return mDisableCT;
+     }
+ 
++    CertificateSource getSource() {
++        return mSource;
++    }
++
+     public Set<TrustAnchor> getTrustAnchors() {
+         // TODO: cache this [but handle mutable sources]
+         Set<TrustAnchor> anchors = new ArraySet<TrustAnchor>();
+diff --git a/nsc/src/android/security/net/config/NetworkSecurityConfig.java b/nsc/src/android/security/net/config/NetworkSecurityConfig.java
+index 929c6178d..28e051cfe 100644
+--- a/nsc/src/android/security/net/config/NetworkSecurityConfig.java
++++ b/nsc/src/android/security/net/config/NetworkSecurityConfig.java
+@@ -22,6 +22,7 @@ import static android.security.NetworkSecurityPolicy.DOMAIN_ENCRYPTION_MODE_OPPO
+ 
+ import static com.android.org.conscrypt.net.flags.Flags.certificateTransparencyDefaultEnabled;
+ import static com.android.org.conscrypt.net.flags.Flags.encryptedClientHelloPlatform;
++import static com.android.org.conscrypt.net.flags.Flags.strictCertProfile;
+ 
+ import android.app.compat.CompatChanges;
+ import android.compat.annotation.ChangeId;
+@@ -75,6 +76,8 @@ public final class NetworkSecurityConfig {
+     private final boolean mHstsEnforced;
+     private final boolean mCertificateTransparencyVerificationRequired;
+     private final int mDomainEncryptionMode;
++    private final boolean mStrictCertProfile;
++    private final Set<Domain> mCrlDomains;
+     private final PinSet mPins;
+     private final List<CertificatesEntryRef> mCertificatesEntryRefs;
+     private Set<TrustAnchor> mAnchors;
+@@ -84,12 +87,15 @@ public final class NetworkSecurityConfig {
+ 
+     private NetworkSecurityConfig(boolean cleartextTrafficPermitted, boolean hstsEnforced,
+                                   boolean certificateTransparencyVerificationRequired,
+-                                  int domainEncryptionMode, PinSet pins,
++                                  int domainEncryptionMode, boolean strictCertProfile,
++                                  Set<Domain> crlDomains, PinSet pins,
+                                   List<CertificatesEntryRef> certificatesEntryRefs) {
+         mCleartextTrafficPermitted = cleartextTrafficPermitted;
+         mHstsEnforced = hstsEnforced;
+         mCertificateTransparencyVerificationRequired = certificateTransparencyVerificationRequired;
+         mDomainEncryptionMode = domainEncryptionMode;
++        mStrictCertProfile = strictCertProfile;
++        mCrlDomains = crlDomains;
+         mPins = pins;
+         mCertificatesEntryRefs = certificatesEntryRefs;
+         // Sort the certificates entry refs so that all entries that override pins come before
+@@ -154,6 +160,14 @@ public final class NetworkSecurityConfig {
+         return mDomainEncryptionMode;
+     }
+ 
++    public boolean isStrictCertProfileEnabled() {
++        return mStrictCertProfile;
++    }
++
++    public Set<Domain> getCrlDomains() {
++        return mCrlDomains;
++    }
++
+     public PinSet getPins() {
+         return mPins;
+     }
+@@ -169,11 +183,27 @@ public final class NetworkSecurityConfig {
+ 
+     /** Sets the NetworkSecurityPolicy for the associated TrustManager */
+     void setNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy policy) {
+-        if (certificateTransparencyDefaultEnabled()) {
+-            getTrustManager().setNetworkSecurityPolicy(new ConscryptNetworkSecurityPolicy(policy));
++        if (certificateTransparencyDefaultEnabled() || (strictCertProfile() && mStrictCertProfile)) {
++            getTrustManager().setNetworkSecurityPolicy(createConscryptPolicy(policy));
+         }
+     }
+ 
++    ConscryptNetworkSecurityPolicy createConscryptPolicy(libcore.net.NetworkSecurityPolicy policy) {
++        if (strictCertProfile() && mStrictCertProfile) {
++            Set<String> exact = new ArraySet<>();
++            Set<String> subs = new ArraySet<>();
++            for (Domain d : mCrlDomains) {
++                if (d.subdomainsIncluded) {
++                    subs.add(d.hostname);
++                } else {
++                    exact.add(d.hostname);
++                }
++            }
++            return new ConscryptNetworkSecurityPolicy(policy, true, exact, subs);
++        }
++        return new ConscryptNetworkSecurityPolicy(policy);
++    }
++
+     /** @hide */
+     public TrustAnchor findTrustAnchorBySubjectAndPublicKey(X509Certificate cert) {
+         for (CertificatesEntryRef ref : mCertificatesEntryRefs) {
+@@ -312,6 +342,9 @@ public final class NetworkSecurityConfig {
+         private boolean mCertificateTransparencyVerificationRequiredSet = false;
+         private int mDomainEncryptionMode = defaultDomainEncryptionMode();
+         private boolean mDomainEncryptionModeSet = false;
++        private boolean mStrictCertProfile = false;
++        private boolean mStrictCertProfileSet = false;
++        private Set<Domain> mCrlDomains;
+         private Builder mParentBuilder;
+ 
+         /**
+@@ -470,17 +503,63 @@ public final class NetworkSecurityConfig {
+             return defaultDomainEncryptionMode();
+         }
+ 
++        Builder setStrictCertProfile(boolean enabled) {
++            mStrictCertProfile = enabled;
++            mStrictCertProfileSet = true;
++            return this;
++        }
++
++        private boolean getEffectiveStrictCertProfile() {
++            if (mStrictCertProfileSet) {
++                return mStrictCertProfile;
++            }
++            if (mParentBuilder != null) {
++                return mParentBuilder.getEffectiveStrictCertProfile();
++            }
++            return false;
++        }
++
++        Builder addCrlDomains(Collection<Domain> domains) {
++            if (mCrlDomains == null) {
++                mCrlDomains = new ArraySet<>();
++            }
++            mCrlDomains.addAll(domains);
++            return this;
++        }
++
++        private Set<Domain> getEffectiveCrlDomains() {
++            if (mCrlDomains != null) {
++                return Collections.unmodifiableSet(new ArraySet<>(mCrlDomains));
++            }
++            if (mParentBuilder != null) {
++                return mParentBuilder.getEffectiveCrlDomains();
++            }
++            return Collections.emptySet();
++        }
++
+         public NetworkSecurityConfig build() {
+             boolean cleartextPermitted = getEffectiveCleartextTrafficPermitted();
+             boolean hstsEnforced = getEffectiveHstsEnforced();
+             boolean certificateTransparencyVerificationRequired =
+                     getCertificateTransparencyVerificationRequired();
+             int domainEncryptionMode = getDomainEncryptionMode();
++            boolean strictCert = getEffectiveStrictCertProfile();
++            Set<Domain> crlDomains = getEffectiveCrlDomains();
+             PinSet pinSet = getEffectivePinSet();
+             List<CertificatesEntryRef> entryRefs = getEffectiveCertificatesEntryRefs();
++            if (strictCert) {
++                List<CertificatesEntryRef> filtered = new ArrayList<>(entryRefs.size());
++                for (CertificatesEntryRef ref : entryRefs) {
++                    if (!(ref.getSource() instanceof UserCertificateSource)) {
++                        filtered.add(ref);
++                    }
++                }
++                entryRefs = filtered;
++            }
+             return new NetworkSecurityConfig(cleartextPermitted, hstsEnforced,
+                                              certificateTransparencyVerificationRequired,
+-                                             domainEncryptionMode, pinSet, entryRefs);
++                                             domainEncryptionMode, strictCert, crlDomains,
++                                             pinSet, entryRefs);
+         }
+     }
+ }
+diff --git a/nsc/src/android/security/net/config/NetworkSecurityTrustManager.java b/nsc/src/android/security/net/config/NetworkSecurityTrustManager.java
+index e5b268092..9c2250c60 100644
+--- a/nsc/src/android/security/net/config/NetworkSecurityTrustManager.java
++++ b/nsc/src/android/security/net/config/NetworkSecurityTrustManager.java
+@@ -60,6 +60,11 @@ public class NetworkSecurityTrustManager extends X509ExtendedTrustManager {
+             KeyStore store = KeyStore.getInstance(KeyStore.getDefaultType());
+             store.load(null);
+             mDelegate = new TrustManagerImpl(store, null, certStore);
++            if (config.isStrictCertProfileEnabled()) {
++                mDelegate.setNetworkSecurityPolicy(
++                        config.createConscryptPolicy(
++                                libcore.net.NetworkSecurityPolicy.getInstance()));
++            }
+         } catch (GeneralSecurityException | IOException e) {
+             throw new RuntimeException(e);
+         }
+diff --git a/nsc/src/android/security/net/config/XmlConfigSource.java b/nsc/src/android/security/net/config/XmlConfigSource.java
+index 46b0e44a4..1e88f5ca2 100644
+--- a/nsc/src/android/security/net/config/XmlConfigSource.java
++++ b/nsc/src/android/security/net/config/XmlConfigSource.java
+@@ -17,6 +17,7 @@
+ package android.security.net.config;
+ 
+ import static com.android.org.conscrypt.net.flags.Flags.networkSecurityConfigLocalhost;
++import static com.android.org.conscrypt.net.flags.Flags.strictCertProfile;
+ 
+ import android.content.Context;
+ import android.content.pm.ApplicationInfo;
+@@ -207,6 +208,21 @@ public class XmlConfigSource implements ConfigSource {
+                 /* namespace= */ null, "enabled", /* defaultValue= */ false);
+     }
+ 
++    private Set<Domain> parseCrlDomains(XmlResourceParser parser)
++            throws IOException, XmlPullParserException, ParserException {
++        int outerDepth = parser.getDepth();
++        Set<Domain> domains = new ArraySet<>();
++        Set<String> seen = new ArraySet<>();
++        while (XmlUtils.nextElementWithin(parser, outerDepth)) {
++            if ("domain".equals(parser.getName())) {
++                domains.add(parseDomain(parser, seen));
++            } else {
++                XmlUtils.skipCurrentTag(parser);
++            }
++        }
++        return domains;
++    }
++
+     private String parseDomainEncryptionMode(XmlResourceParser parser)
+             throws IOException, XmlPullParserException, ParserException {
+         return parser.getAttributeValue(/* namespace= */ null, "mode");
+@@ -329,6 +345,33 @@ public class XmlConfigSource implements ConfigSource {
+                 }
+                 builder.setCertificateTransparencyVerificationRequired(
+                         parseCertificateTransparency(parser));
++            } else if ("security-profile".equals(tagName)) {
++                if (!strictCertProfile()) {
++                    XmlUtils.skipCurrentTag(parser);
++                } else {
++                    if (configType != CONFIG_BASE && configType != CONFIG_DOMAIN) {
++                        throw new ParserException(
++                                parser,
++                                "security-profile not allowed in " + getConfigString(configType));
++                    }
++                    String name = parser.getAttributeValue(null, "name");
++                    if (!"android-strict-cert".equals(name)) {
++                        throw new ParserException(parser, "Unknown security-profile: " + name);
++                    }
++                    builder.setStrictCertProfile(true);
++                    XmlUtils.skipCurrentTag(parser);
++                }
++            } else if ("crl-domains".equals(tagName)) {
++                if (!strictCertProfile()) {
++                    XmlUtils.skipCurrentTag(parser);
++                } else {
++                    if (configType != CONFIG_BASE && configType != CONFIG_DOMAIN) {
++                        throw new ParserException(
++                                parser,
++                                "crl-domains not allowed in " + getConfigString(configType));
++                    }
++                    builder.addCrlDomains(parseCrlDomains(parser));
++                }
+             } else if ("domainEncryption".equals(tagName)) {
+                 if (configType != CONFIG_BASE && configType != CONFIG_DOMAIN) {
+                     throw new ParserException(
+diff --git a/nsc/tests/src/android/security/net/config/NetworkSecurityConfigTests.java b/nsc/tests/src/android/security/net/config/NetworkSecurityConfigTests.java
+index f6ac48406..c4522a630 100644
+--- a/nsc/tests/src/android/security/net/config/NetworkSecurityConfigTests.java
++++ b/nsc/tests/src/android/security/net/config/NetworkSecurityConfigTests.java
+@@ -326,4 +326,31 @@ public class NetworkSecurityConfigTests {
+             }
+         }
+     }
++
++    public void testStrictCertProfileExcludesUserCertsAndPropagatesCrlDomains() {
++        NetworkSecurityConfig config =
++                new NetworkSecurityConfig.Builder()
++                        .setStrictCertProfile(true)
++                        .addCrlDomains(
++                                java.util.Arrays.asList(
++                                        new Domain("crl.example.com", false),
++                                        new Domain("corp.example.com", true)))
++                        .addCertificatesEntryRef(
++                                new CertificatesEntryRef(
++                                        UserCertificateSource.getInstance(), false, false))
++                        .addCertificatesEntryRef(
++                                new CertificatesEntryRef(
++                                        SystemCertificateSource.getInstance(), false, false))
++                        .build();
++        assertTrue(config.isStrictCertProfileEnabled());
++        assertEquals(2, config.getCrlDomains().size());
++        com.android.org.conscrypt.ConscryptNetworkSecurityPolicy policy =
++                config.createConscryptPolicy(libcore.net.NetworkSecurityPolicy.getInstance());
++        if (com.android.org.conscrypt.net.flags.Flags.strictCertProfile()) {
++            assertTrue(policy.isStrictCertVerificationRequired("app.example.com"));
++            assertTrue(policy.isStrictCertCrlDomainAllowed("app.example.com", "crl.example.com"));
++            assertTrue(policy.isStrictCertCrlDomainAllowed("app.example.com", "a.corp.example.com"));
++            assertFalse(policy.isStrictCertCrlDomainAllowed("app.example.com", "evil.example.com"));
++        }
++    }
+ }
+diff --git a/platform/src/main/java/org/conscrypt/ConscryptNetworkSecurityPolicy.java b/platform/src/main/java/org/conscrypt/ConscryptNetworkSecurityPolicy.java
+index 3bd6ab52b..897cec9c4 100644
+--- a/platform/src/main/java/org/conscrypt/ConscryptNetworkSecurityPolicy.java
++++ b/platform/src/main/java/org/conscrypt/ConscryptNetworkSecurityPolicy.java
+@@ -18,6 +18,13 @@ package org.conscrypt;
+ 
+ import org.conscrypt.metrics.CertificateTransparencyVerificationReason;
+ 
++import java.util.Collections;
++import java.util.Locale;
++import java.util.Set;
++
++import libcore.util.NonNull;
++import libcore.util.Nullable;
++
+ /**
+  * ConscryptNetworkSecurityPolicy for the platform (mainline).
+  *
+@@ -26,13 +33,26 @@ import org.conscrypt.metrics.CertificateTransparencyVerificationReason;
+ @SuppressWarnings("HiddenSuperclass")
+ public class ConscryptNetworkSecurityPolicy implements NetworkSecurityPolicy {
+     private final libcore.net.NetworkSecurityPolicy policy;
++    private final boolean strictCertRequired;
++    private final Set<String> crlExactDomains;
++    private final Set<String> crlSubdomains;
+ 
+     public static ConscryptNetworkSecurityPolicy getDefault() {
+         return new ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy.getInstance());
+     }
+ 
+     public ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy policy) {
++        this(policy, false, Collections.emptySet(), Collections.emptySet());
++    }
++
++    public ConscryptNetworkSecurityPolicy(@NonNull libcore.net.NetworkSecurityPolicy policy,
++                                          boolean strictCertRequired,
++                                          @Nullable Set<String> crlExactDomains,
++                                          @Nullable Set<String> crlSubdomains) {
+         this.policy = policy;
++        this.strictCertRequired = strictCertRequired;
++        this.crlExactDomains = crlExactDomains != null ? crlExactDomains : Collections.emptySet();
++        this.crlSubdomains = crlSubdomains != null ? crlSubdomains : Collections.emptySet();
+     }
+ 
+     @Override
+@@ -97,4 +117,29 @@ public class ConscryptNetworkSecurityPolicy implements NetworkSecurityPolicy {
+                 return DomainEncryptionMode.UNKNOWN;
+         }
+     }
++
++    @Override
++    public boolean isStrictCertVerificationRequired(String hostname) {
++        return org.conscrypt.net.flags.Flags.strictCertProfile() && strictCertRequired;
++    }
++
++    @Override
++    public boolean isStrictCertCrlDomainAllowed(String hostname, String crlHost) {
++        if (!isStrictCertVerificationRequired(hostname) || crlHost == null || crlHost.isEmpty()) {
++            return false;
++        }
++        String normalized = crlHost.toLowerCase(Locale.US);
++        if (normalized.endsWith(".")) {
++            normalized = normalized.substring(0, normalized.length() - 1);
++        }
++        if (crlExactDomains.contains(normalized) || crlSubdomains.contains(normalized)) {
++            return true;
++        }
++        for (String sub : crlSubdomains) {
++            if (normalized.endsWith("." + sub)) {
++                return true;
++            }
++        }
++        return false;
++    }
+ }
+diff --git a/repackaged/common/src/main/java/com/android/org/conscrypt/NetworkSecurityPolicy.java b/repackaged/common/src/main/java/com/android/org/conscrypt/NetworkSecurityPolicy.java
+index e20211300..0defccb55 100644
+--- a/repackaged/common/src/main/java/com/android/org/conscrypt/NetworkSecurityPolicy.java
++++ b/repackaged/common/src/main/java/com/android/org/conscrypt/NetworkSecurityPolicy.java
+@@ -33,4 +33,12 @@ public interface NetworkSecurityPolicy {
+             String hostname);
+ 
+     DomainEncryptionMode getDomainEncryptionMode(String hostname);
++
++    default boolean isStrictCertVerificationRequired(String hostname) {
++        return false;
++    }
++
++    default boolean isStrictCertCrlDomainAllowed(String hostname, String crlHost) {
++        return false;
++    }
+ }
+diff --git a/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java b/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
+index ca13cdeff..61d439899 100644
+--- a/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
++++ b/repackaged/common/src/main/java/com/android/org/conscrypt/TrustManagerImpl.java
+@@ -731,6 +731,9 @@ public final class TrustManagerImpl
+                 return wholeChain;
+             }
+ 
++            final boolean strictCert = !clientAuth && host != null && policy != null
++                    && policy.isStrictCertVerificationRequired(host);
++
+             ChainStrengthAnalyzer.check(untrustedChain);
+ 
+             // Validate the untrusted part of the chain
+diff --git a/repackaged/platform/src/main/java/com/android/org/conscrypt/ConscryptNetworkSecurityPolicy.java b/repackaged/platform/src/main/java/com/android/org/conscrypt/ConscryptNetworkSecurityPolicy.java
+index d9f330580..616e623a0 100644
+--- a/repackaged/platform/src/main/java/com/android/org/conscrypt/ConscryptNetworkSecurityPolicy.java
++++ b/repackaged/platform/src/main/java/com/android/org/conscrypt/ConscryptNetworkSecurityPolicy.java
+@@ -19,6 +19,13 @@ package com.android.org.conscrypt;
+ 
+ import com.android.org.conscrypt.metrics.CertificateTransparencyVerificationReason;
+ 
++import java.util.Collections;
++import java.util.Locale;
++import java.util.Set;
++
++import libcore.util.NonNull;
++import libcore.util.Nullable;
++
+ /**
+  * ConscryptNetworkSecurityPolicy for the platform (mainline).
+  *
+@@ -31,6 +38,9 @@ FlaggedApi(com.android.org.conscrypt.net.flags.Flags.FLAG_CERTIFICATE_TRANSPAREN
+ @SuppressWarnings("HiddenSuperclass")
+ public class ConscryptNetworkSecurityPolicy implements NetworkSecurityPolicy {
+     private final libcore.net.NetworkSecurityPolicy policy;
++    private final boolean strictCertRequired;
++    private final Set<String> crlExactDomains;
++    private final Set<String> crlSubdomains;
+ 
+     public static ConscryptNetworkSecurityPolicy getDefault() {
+         return new ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy.getInstance());
+@@ -40,7 +50,20 @@ public class ConscryptNetworkSecurityPolicy implements NetworkSecurityPolicy {
+             com.android.org.conscrypt.net.flags.Flags.FLAG_CERTIFICATE_TRANSPARENCY_DEFAULT_ENABLED)
+     @libcore.api.CorePlatformApi(status = libcore.api.CorePlatformApi.Status.STABLE)
+     public ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy policy) {
++        this(policy, false, Collections.emptySet(), Collections.emptySet());
++    }
++
++    @android.annotation.FlaggedApi(
++            com.android.org.conscrypt.net.flags.Flags.FLAG_STRICT_CERT_PROFILE)
++    @libcore.api.CorePlatformApi(status = libcore.api.CorePlatformApi.Status.STABLE)
++    public ConscryptNetworkSecurityPolicy(@NonNull libcore.net.NetworkSecurityPolicy policy,
++                                          boolean strictCertRequired,
++                                          @Nullable Set<String> crlExactDomains,
++                                          @Nullable Set<String> crlSubdomains) {
+         this.policy = policy;
++        this.strictCertRequired = strictCertRequired;
++        this.crlExactDomains = crlExactDomains != null ? crlExactDomains : Collections.emptySet();
++        this.crlSubdomains = crlSubdomains != null ? crlSubdomains : Collections.emptySet();
+     }
+ 
+     @Override
+@@ -105,4 +128,29 @@ public class ConscryptNetworkSecurityPolicy implements NetworkSecurityPolicy {
+                 return DomainEncryptionMode.UNKNOWN;
+         }
+     }
++
++    @Override
++    public boolean isStrictCertVerificationRequired(String hostname) {
++        return com.android.org.conscrypt.net.flags.Flags.strictCertProfile() && strictCertRequired;
++    }
++
++    @Override
++    public boolean isStrictCertCrlDomainAllowed(String hostname, String crlHost) {
++        if (!isStrictCertVerificationRequired(hostname) || crlHost == null || crlHost.isEmpty()) {
++            return false;
++        }
++        String normalized = crlHost.toLowerCase(Locale.US);
++        if (normalized.endsWith(".")) {
++            normalized = normalized.substring(0, normalized.length() - 1);
++        }
++        if (crlExactDomains.contains(normalized) || crlSubdomains.contains(normalized)) {
++            return true;
++        }
++        for (String sub : crlSubdomains) {
++            if (normalized.endsWith("." + sub)) {
++                return true;
++            }
++        }
++        return false;
++    }
+ }
+diff --git a/srcgen/flagged-api.json b/srcgen/flagged-api.json
+index 6ebf29f93..9e56b5ebe 100644
+--- a/srcgen/flagged-api.json
++++ b/srcgen/flagged-api.json
+@@ -47,6 +47,10 @@
+     "@location": "method:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy#ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy)",
+     "value": "com.android.org.conscrypt.net.flags.Flags.FLAG_CERTIFICATE_TRANSPARENCY_DEFAULT_ENABLED"
+   },
++  {
++    "@location": "method:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy#ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy,boolean,Set<String>,Set<String>)",
++    "value": "com.android.org.conscrypt.net.flags.Flags.FLAG_STRICT_CERT_PROFILE"
++  },
+   {
+     "@location": "type:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy",
+     "value": "com.android.org.conscrypt.net.flags.Flags.FLAG_CERTIFICATE_TRANSPARENCY_DEFAULT_ENABLED"
+diff --git a/srcgen/stable-core-platform-api.txt b/srcgen/stable-core-platform-api.txt
+index 5d8c3eccb..f91c8ae8f 100644
+--- a/srcgen/stable-core-platform-api.txt
++++ b/srcgen/stable-core-platform-api.txt
+@@ -1,6 +1,7 @@
+ method:com.android.org.conscrypt.ClientSessionContext#setPersistentCache(SSLClientSessionCache)
+ method:com.android.org.conscrypt.Conscrypt#getDefaultX509TrustManager()
+ method:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy#ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy)
++method:com.android.org.conscrypt.ConscryptNetworkSecurityPolicy#ConscryptNetworkSecurityPolicy(libcore.net.NetworkSecurityPolicy,boolean,Set<String>,Set<String>)
+ method:com.android.org.conscrypt.ConscryptX509TrustManager#checkServerTrusted(X509Certificate[],String,String)
+ method:com.android.org.conscrypt.ConscryptX509TrustManager#checkServerTrusted(X509Certificate[],byte[],byte[],String,String)
+ method:com.android.org.conscrypt.FileClientSessionCache#usingDirectory(File)
+-- 
+2.56.1.987.g2ec0ab4260-goog
+

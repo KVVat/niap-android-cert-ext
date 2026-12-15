@@ -41,6 +41,7 @@ android {
     }
     buildFeatures {
         compose = true
+        aidl = true
     }
 }
 
@@ -82,16 +83,19 @@ tasks.register<Copy>("copyApkToCore") {
     }
     into(coreResourcesDir)
 
-    rename { "cert-manager-debug.apk" }
+    rename { "cert-manager-system-debug.apk" }
 
     doLast {
         println("✅ APK copied to: ${coreResourcesDir.absolutePath}")
     }
 }
 
-tasks.configureEach {
-    if (name == "assemble" || name == "assembleDebug") {
-        finalizedBy("copyApkToCore")
+val skipTestbedCopy = providers.gradleProperty("skipTestbedCopy").map { it.toBoolean() }.getOrElse(false)
+if (!skipTestbedCopy) {
+    tasks.configureEach {
+        if (name == "assemble" || name == "assembleDebug") {
+            finalizedBy("copyApkToCore")
+        }
     }
 }
 

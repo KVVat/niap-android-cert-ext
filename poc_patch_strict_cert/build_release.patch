@@ -1,0 +1,26 @@
+From df0a146ffe0a80829ba7d22d2a2f24a13fd9422b Mon Sep 17 00:00:00 2001
+From: Koki Watanabe <wkouki@google.com>
+Date: Tue, 15 Dec 2026 04:24:35 +0000
+Subject: [PATCH] Enable strict_cert_profile aconfig flag in trunk_staging
+
+Change-Id: I60a34d2cefd05fb7183f8bbf8518efcbd9fc3fec
+---
+ .../strict_cert_profile_flag_values.textproto               | 6 ++++++
+ 1 file changed, 6 insertions(+)
+ create mode 100644 aconfig/trunk_staging/com.android.org.conscrypt.net.flags/strict_cert_profile_flag_values.textproto
+
+diff --git a/aconfig/trunk_staging/com.android.org.conscrypt.net.flags/strict_cert_profile_flag_values.textproto b/aconfig/trunk_staging/com.android.org.conscrypt.net.flags/strict_cert_profile_flag_values.textproto
+new file mode 100644
+index 000000000..4c1eab37c
+--- /dev/null
++++ b/aconfig/trunk_staging/com.android.org.conscrypt.net.flags/strict_cert_profile_flag_values.textproto
+@@ -0,0 +1,6 @@
++flag_value {
++  package: "com.android.org.conscrypt.net.flags"
++  name: "strict_cert_profile"
++  state: ENABLED
++  permission: READ_ONLY
++}
+-- 
+2.56.1.987.g2ec0ab4260-goog
+

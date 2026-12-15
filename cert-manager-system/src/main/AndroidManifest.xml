@@ -18,13 +18,24 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Note: Privileged system service. Never apply android-strict-cert to its own NSC.
+         Cleartext HTTP is permitted here strictly because this daemon performs out-of-band
+         RFC 5280 HTTP CRL fetching on behalf of apps that set cleartextTrafficPermitted="false". -->
     <application
         android:allowBackup="true"
         android:label="NIAP Cert Manager (System)"
-        android:usesCleartextTraffic="false"
+        android:usesCleartextTraffic="true"
         android:persistent="true"
         android:forceQueryable="true"
         android:supportsRtl="true">
+
+        <service
+            android:name="com.android.niap.cert.service.CrlFetcherService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.security.net.config.crl.FETCH_CRL" />
+            </intent-filter>
+        </service>
 
         <service
             android:name="com.android.niap.cert.service.NiapCertService"

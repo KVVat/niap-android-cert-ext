@@ -17,107 +17,99 @@
 package com.example.niap.strictbrowser
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
-import android.view.Menu
-import android.view.MenuItem
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.util.Log
+import android.widget.ScrollView
+import android.widget.TextView
+import java.net.URL
+import java.util.concurrent.Executors
+import javax.net.ssl.HttpsURLConnection
 
+/**
+ * Minimal OS-level Network Security Config test app (NO cert-lib dependency).
+ *
+ * Connects using standard platform {@link HttpsURLConnection} (Conscrypt + NSC) so that
+ * {@code <security-profile name="android-strict-cert"/>} is exercised transparently by the OS.
+ *
+ * Launch via adb:
+ *   adb shell am start -n com.example.niap.strictbrowser/.MainActivity \
+ *       -e openurl https://localhost:9443/
+ */
 class MainActivity : Activity() {
-    private lateinit var webView: WebView
+    companion object {
+        private const val TAG = "StrictBrowser"
+    }
 
-    private val testSites = listOf(
-        "https://csrc.nist.gov" to "NIST CSRC",
-        "https://www.whitehouse.gov" to "White House",
-        "https://www.google.com" to "Google",
-        "https://www.wikipedia.org" to "Wikipedia (Fail check)",
-        "https://x.com" to "x.com (Out of bounds - should apply base setting)",
-        "https://example.com" to "Example.com (Out of bounds - should apply base setting)"
-
-    )
+    private lateinit var outputView: TextView
+    private val executor = Executors.newSingleThreadExecutor()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        
-        webView = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            webViewClient = object : WebViewClient() {
-                override fun onReceivedError(
-                    view: WebView,
-                    request: android.webkit.WebResourceRequest,
-                    error: android.webkit.WebResourceError
-                ) {
-                    if (request.isForMainFrame) {
-                        val errorHtml = """
-                            <html>
-                            <body style="padding: 20px; font-family: sans-serif; background-color: #FFF0F0; color: #D8000C;">
-                                <h1 style="font-size: 20px; margin-bottom: 10px;">Connection Blocked</h1>
-                                <p style="font-size: 14px; line-height: 1.5;">
-                                    <b>Error Code:</b> ${error.errorCode}<br/>
-                                    <b>Description:</b> ${error.description}<br/>
-                                    <b>Target URL:</b> ${request.url}
-                                </p>
-                            </body>
-                            </html>
-                        """.trimIndent()
-                        view.loadDataWithBaseURL(null, errorHtml, "text/html", "UTF-8", null)
-                    } else {
-                        android.util.Log.w("StrictBrowser", "Subresource load error: ${request.url}")
-                    }
-                }
+        outputView = TextView(this).apply {
+            textSize = 14f
+            setPadding(32, 32, 32, 32)
+            text = "StrictBrowser (OS-level NSC test app, no cert-lib)\nWaiting for openurl intent..."
+        }
+        setContentView(ScrollView(this).apply { addView(outputView) })
+        handleIntent(intent)
+    }
 
-                override fun onReceivedSslError(
-                    view: WebView,
-                    handler: android.webkit.SslErrorHandler,
-                    error: android.net.http.SslError
-                ) {
-                    val requestUrl = error.url
-                    val mainUrl = view.url
-                    val isMainFrame = mainUrl == null || requestUrl.startsWith(mainUrl) || mainUrl.startsWith(requestUrl)
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) {
+            setIntent(intent)
+            handleIntent(intent)
+        }
+    }
 
-                    if (isMainFrame) {
-                        val errorHtml = """
-                            <html>
-                            <body style="padding: 20px; font-family: sans-serif; background-color: #FFF0F0; color: #D8000C;">
-                                <h1 style="font-size: 20px; margin-bottom: 10px;">SSL Handshake Blocked (NIAP Violation)</h1>
-                                <p style="font-size: 14px; line-height: 1.5;">
-                                    <b>Primary Ssl Error Code:</b> ${error.primaryError}<br/>
-                                    <b>Certificate:</b> ${error.certificate}<br/>
-                                    <b>Target URL:</b> ${error.url}
-                                </p>
-                            </body>
-                            </html>
-                        """.trimIndent()
-                        view.loadDataWithBaseURL(null, errorHtml, "text/html", "UTF-8", null)
-                        handler.cancel()
-                    } else {
-                        android.util.Log.w("StrictBrowser", "Blocking subresource due to SSL Error: $requestUrl")
-                        handler.cancel()
-                    }
-                }
+    private fun handleIntent(intent: Intent) {
+        val targetUrl = intent.getStringExtra("openurl") ?: return
+        outputView.text = "Connecting to $targetUrl ..."
+        executor.execute {
+            runRequest(targetUrl)
+        }
+    }
+
+    private fun runRequest(targetUrl: String) {
+        var conn: HttpsURLConnection? = null
+        try {
+            val url = URL(targetUrl)
+            conn = (url.openConnection() as HttpsURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                instanceFollowRedirects = false
+                requestMethod = "GET"
             }
-        }
-        setContentView(webView)
-        
-        val openUrl = intent.getStringExtra("openurl")
-        if (openUrl != null) {
-            webView.loadUrl(openUrl)
-        } else {
-            // load google.com first and it should work by domain-config
-            webView.loadUrl("https://google.com")
+            val code = conn.responseCode
+            val protocol = try { conn.cipherSuite } catch (_: Exception) { "unknown" }
+            val msg = "RESULT=SUCCESS status=$code cipher=$protocol url=$targetUrl"
+            Log.i(TAG, msg)
+            runOnUiThread { outputView.text = msg }
+        } catch (e: Throwable) {
+            val chain = buildErrorChain(e)
+            val msg = "RESULT=FAIL error=$chain url=$targetUrl"
+            Log.e(TAG, msg, e)
+            runOnUiThread { outputView.text = msg }
+        } finally {
+            conn?.disconnect()
         }
     }
 
-    override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        testSites.forEachIndexed { index, pair ->
-            menu.add(Menu.NONE, index, Menu.NONE, pair.second)
+    private fun buildErrorChain(t: Throwable): String {
+        val sb = StringBuilder()
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 6) {
+            if (depth > 0) sb.append(" <- ")
+            sb.append(cur.javaClass.simpleName)
+            val m = cur.message
+            if (!m.isNullOrBlank()) {
+                sb.append(": ").append(m.replace('\n', ' '))
+            }
+            cur = cur.cause
+            depth++
         }
-        return true
-    }
-
-    override fun onOptionsItemSelected(item: MenuItem): Boolean {
-        val url = testSites[item.itemId].first
-        webView.loadUrl(url)
-        return true
+        return sb.toString()
     }
 }
