@@ -1,4 +1,4 @@
-From d2cad079d813ae004cedae9beb8207c1c8e47878 Mon Sep 17 00:00:00 2001
+From 11c6052f2579fd3aa41c03cd67693bdab65a1994 Mon Sep 17 00:00:00 2001
 From: Koki Watanabe <wkouki@google.com>
 Date: Tue, 15 Dec 2026 04:26:46 +0000
 Subject: [PATCH 2/4] Conscrypt: add strict chain strength check for

@@ -1,4 +1,4 @@
-From 596a28eaadc1e92f746ee92a93a2b92c0d6fdae1 Mon Sep 17 00:00:00 2001
+From fafb0f03f9846951c488e7e5bb66ff527716048c Mon Sep 17 00:00:00 2001
 From: Koki Watanabe <wkouki@google.com>
 Date: Tue, 15 Dec 2026 04:44:54 +0000
 Subject: [PATCH 4/4] Conscrypt: add hard-fail CRL revocation checker and

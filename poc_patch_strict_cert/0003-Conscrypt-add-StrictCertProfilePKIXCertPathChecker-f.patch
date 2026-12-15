@@ -1,4 +1,4 @@
-From 31fba99bfd604ac4d02d4e3fec7979689249bb93 Mon Sep 17 00:00:00 2001
+From 4a16a2d37c462fdbe6b412af1a57386f10c13c1b Mon Sep 17 00:00:00 2001
 From: Koki Watanabe <wkouki@google.com>
 Date: Tue, 15 Dec 2026 04:34:15 +0000
 Subject: [PATCH 3/4] Conscrypt: add StrictCertProfilePKIXCertPathChecker for
