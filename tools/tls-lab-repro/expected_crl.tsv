@@ -1,0 +1,10 @@
+case	cert_profile	root_crl	inter_crl	crl_domains	s_server_args	expected	notes
+crl-no-staple-good	std	root-good.crl	inter-good.crl	localhost	-	200	No OCSP staple + good leaf and intermediate CRLs -> succeeds
+crl-no-staple-leaf-revoked	std	root-good.crl	inter-leaf-revoked.crl	localhost	-	FAIL	No OCSP staple + leaf revoked in intermediate CRL -> fails
+crl-staple-inter-revoked	std	root-inter-revoked.crl	inter-good.crl	localhost	-status_file {{CRL_PKI}}/leaf-ocsp-good.der	FAIL	Valid leaf OCSP staple + intermediate CA revoked by root CRL -> fails
+crl-expired	std	root-good.crl	inter-expired.crl	localhost	-	FAIL	Expired leaf CRL (nextUpdate in the past) -> fails
+crl-signer-no-crlsign	nocrl	root-good.crl	inter-nocrl.crl	localhost	-	FAIL	CRL signed by intermediate CA without KeyUsage.cRLSign (MDFPP Test 63) -> fails
+crl-sha256	std	root-good.crl	inter-sha256.crl	localhost	-	FAIL	CRL signed with SHA-256 instead of approved SHA-384/512 -> fails
+crl-unreachable	std	OFF	OFF	localhost	-	FAIL	CRL HTTP server unreachable -> fails closed
+crl-host-not-declared	std	root-good.crl	inter-good.crl	example.com	-	FAIL	CDP host (localhost) not declared in crl_domains -> fails
+crl-staple-good-crls	std	root-good.crl	inter-good.crl	localhost	-status_file {{CRL_PKI}}/leaf-ocsp-good.der	200	Valid leaf OCSP staple + good intermediate CRL -> succeeds

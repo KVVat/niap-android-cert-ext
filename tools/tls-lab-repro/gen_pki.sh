@@ -151,4 +151,161 @@ b64_single_line ca.der ca.b64
 b64_single_line client-ca.der client-ca.b64
 b64_single_line client.p12 client.p12.b64
 
-echo "PKI generated in $OUT_DIR (OpenSSL: $("$O" version), OCSP_DAYS=$OCSP_DAYS)"
+# --- 8. 3-Tier CRL Test PKI (root -> intermediate -> leaf, HTTP CDP on localhost:$CRL_PORT) ---
+CRL_PORT="${CRL_PORT:-9470}"
+CRL_DIR="$OUT_DIR/crl"
+mkdir -p "$CRL_DIR"
+(
+  cd "$CRL_DIR"
+
+  make_ca_conf() {
+    local conf="$1"
+    local cert="$2"
+    local key="$3"
+    local db="$4"
+    local crlnum="$5"
+    cat > "$conf" <<EOF
+[ca]
+default_ca = CA_default
+
+[CA_default]
+database = $db
+crlnumber = $crlnum
+certificate = $cert
+private_key = $key
+default_md = sha384
+default_crl_days = $OCSP_DAYS
+crl_extensions = crl_ext_std
+
+[crl_ext_std]
+authorityKeyIdentifier = keyid:always
+EOF
+  }
+
+  gencrl_der() {
+    local conf="$1"
+    local out="$2"
+    shift 2
+    "$O" ca -config "$conf" -gencrl "$@" -out "$out.pem"
+    "$O" crl -in "$out.pem" -outform DER -out "$out"
+  }
+
+  # 8a. CRL Root CA (P-384, SHA-384, keyCertSign + cRLSign)
+  "$O" ecparam -name secp384r1 -genkey -noout -out root.key
+  "$O" req -x509 -new -key root.key -sha384 -days 3650 \
+    -subj "/CN=NIAP Lab CRL Root CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
+    -out root.crt
+  "$O" x509 -in root.crt -outform DER -out root.der
+  b64_single_line root.der root.b64
+
+  # 8b. CRL Intermediate CA (with cRLSign, CDP on localhost:$CRL_PORT/root.crl)
+  "$O" ecparam -name secp384r1 -genkey -noout -out inter.key
+  "$O" req -new -key inter.key -subj "/CN=NIAP Lab CRL Intermediate CA" -out inter.csr
+  cat > inter.ext <<EOF
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,keyCertSign,cRLSign
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+crlDistributionPoints=URI:http://localhost:${CRL_PORT}/root.crl
+EOF
+  "$O" x509 -req -in inter.csr -CA root.crt -CAkey root.key -CAcreateserial \
+    -sha384 -days 365 -extfile inter.ext -out inter.crt
+
+  # 8c. CRL Intermediate CA WITHOUT cRLSign (MDFPP 3.3 FIA_X509_EXT.1 Test 63)
+  "$O" ecparam -name secp384r1 -genkey -noout -out inter-nocrl.key
+  "$O" req -new -key inter-nocrl.key -subj "/CN=NIAP Lab No-cRLSign Intermediate CA" -out inter-nocrl.csr
+  cat > inter-nocrl.ext <<EOF
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,keyCertSign
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+crlDistributionPoints=URI:http://localhost:${CRL_PORT}/root.crl
+EOF
+  "$O" x509 -req -in inter-nocrl.csr -CA root.crt -CAkey root.key -CAcreateserial \
+    -sha384 -days 365 -extfile inter-nocrl.ext -out inter-nocrl.crt
+
+  # 8d. Leaf issued by inter.crt (CDP on localhost:$CRL_PORT/inter.crl)
+  "$O" ecparam -name secp384r1 -genkey -noout -out leaf.key
+  "$O" req -new -key leaf.key -subj "/CN=localhost" -out leaf.csr
+  cat > leaf.ext <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+subjectAltName=DNS:localhost,IP:127.0.0.1
+crlDistributionPoints=URI:http://localhost:${CRL_PORT}/inter.crl
+EOF
+  "$O" x509 -req -in leaf.csr -CA inter.crt -CAkey inter.key -CAcreateserial \
+    -sha384 -days 365 -extfile leaf.ext -out leaf.crt
+
+  # 8e. Leaf issued by inter-nocrl.crt
+  "$O" ecparam -name secp384r1 -genkey -noout -out leaf-nocrl.key
+  "$O" req -new -key leaf-nocrl.key -subj "/CN=localhost" -out leaf-nocrl.csr
+  cat > leaf-nocrl.ext <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+subjectAltName=DNS:localhost,IP:127.0.0.1
+crlDistributionPoints=URI:http://localhost:${CRL_PORT}/inter.crl
+EOF
+  "$O" x509 -req -in leaf-nocrl.csr -CA inter-nocrl.crt -CAkey inter-nocrl.key -CAcreateserial \
+    -sha384 -days 365 -extfile leaf-nocrl.ext -out leaf-nocrl.crt
+
+  # 8f. Root CRLs (good + intermediate revoked)
+  INTER_SERIAL="$("$O" x509 -in inter.crt -noout -serial | cut -d= -f2)"
+  : > root-db-good.txt
+  printf "R\t301231235959Z\t%s,cACompromise\t%s\tunknown\t/CN=NIAP Lab CRL Intermediate CA\n" \
+    "$REV_DATE" "$INTER_SERIAL" > root-db-revoked.txt
+  echo "01" > root-crlnum-1.txt
+  echo "02" > root-crlnum-2.txt
+
+  make_ca_conf root-good.cnf root.crt root.key root-db-good.txt root-crlnum-1.txt
+  gencrl_der root-good.cnf root-good.crl
+
+  make_ca_conf root-revoked.cnf root.crt root.key root-db-revoked.txt root-crlnum-2.txt
+  gencrl_der root-revoked.cnf root-inter-revoked.crl
+
+  # 8g. Intermediate CRLs (good, leaf revoked, expired, SHA-256)
+  LEAF_SERIAL="$("$O" x509 -in leaf.crt -noout -serial | cut -d= -f2)"
+  : > inter-db-good.txt
+  printf "R\t301231235959Z\t%s,keyCompromise\t%s\tunknown\t/CN=localhost\n" \
+    "$REV_DATE" "$LEAF_SERIAL" > inter-db-revoked.txt
+  echo "01" > inter-crlnum-1.txt
+  echo "02" > inter-crlnum-2.txt
+  echo "03" > inter-crlnum-3.txt
+  echo "04" > inter-crlnum-4.txt
+
+  make_ca_conf inter-good.cnf inter.crt inter.key inter-db-good.txt inter-crlnum-1.txt
+  gencrl_der inter-good.cnf inter-good.crl
+
+  make_ca_conf inter-revoked.cnf inter.crt inter.key inter-db-revoked.txt inter-crlnum-2.txt
+  gencrl_der inter-revoked.cnf inter-leaf-revoked.crl
+
+  make_ca_conf inter-sha256.cnf inter.crt inter.key inter-db-good.txt inter-crlnum-3.txt
+  gencrl_der inter-sha256.cnf inter-sha256.crl -md sha256
+
+  make_ca_conf inter-expired.cnf inter.crt inter.key inter-db-good.txt inter-crlnum-4.txt
+  gencrl_der inter-expired.cnf inter-expired.crl -crlsec 1
+  sleep 2
+
+  # 8h. CRL signed by inter-nocrl.crt (missing cRLSign)
+  : > nocrl-db.txt
+  echo "01" > nocrl-crlnum.txt
+  make_ca_conf nocrl.cnf inter-nocrl.crt inter-nocrl.key nocrl-db.txt nocrl-crlnum.txt
+  gencrl_der nocrl.cnf inter-nocrl.crl
+
+  # 8i. Good OCSP staple for leaf.crt (signed by inter.crt)
+  printf "V\t301231235959Z\t\t%s\tunknown\t/CN=localhost\n" "$LEAF_SERIAL" > ocsp-good.txt
+  "$O" ocsp -issuer inter.crt -cert leaf.crt -no_nonce -reqout leaf-ocsp.req
+  "$O" ocsp -reqin leaf-ocsp.req -index ocsp-good.txt -CA inter.crt \
+    -rsigner inter.crt -rkey inter.key -rmd sha384 -ndays "$OCSP_DAYS" \
+    -respout leaf-ocsp-good.der
+)
+
+echo "PKI generated in $OUT_DIR (OpenSSL: $("$O" version), OCSP_DAYS=$OCSP_DAYS, CRL_PORT=$CRL_PORT)"
