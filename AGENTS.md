@@ -160,6 +160,12 @@ When designing and discussing the `niap-strict` NetworkSecurityConfig profile wi
 ## 10. System Apps vs Third-Party Apps (`cert-manager-system`)
 **CRITICAL RULE**: The `cert-manager-system` is a Privileged System App. You must **NOT** configure its `network_security_config.xml` to use `<security-profile name="niap-strict">`. The NIAP strict TLS profile is intended strictly for third-party/user-installed applications (like `cert-test-app`). System services should maintain their standard network security posture.
 
+**Hidden-API rule for privileged apps (lesson learned 2026-12-15)**: Being a privileged app does not exempt code from hidden-API enforcement. Only signing with the platform key does. When `cert-manager-system` is installed with `adb push` into `/system/priv-app/` (debug-signed, as in the current OS-track setup), it runs in the normal `app` hidden-API domain.
+- Never bundle a class with the same fully qualified name as a class on the boot class path, for example an AIDL interface that the patched Conscrypt module also defines, such as `android.security.net.config.crl.ICrlFetcher`. The boot class path copy wins, its members are hidden API, and the app crashes. In that case the crash is `NoSuchMethodError` on `Stub.<init>`, and logcat shows `hiddenapi: Accessing hidden method ... api=blocked`.
+- To implement a binder interface that the platform defines, write the `Binder` by hand with the same interface descriptor and transaction layout (see `CrlFetcherService` on `feature/strict-cert-nsc`).
+- After installing it, check `adb logcat | grep -i hiddenapi` for `com.android.niap`, as for the app-level modules (§12).
+- Background: the original POC worked because it built `CertManagerGoogle.apk` into the image with `certificate: "platform"`, which puts the app in the platform domain.
+
 ---
 
 ## 11. Required Verification Environment Combination
@@ -189,7 +195,7 @@ All tests must ensure this exact combination is in place.
 5. **Scan for hidden-API usage in every device run.** Collect the app's `hiddenapi` log lines (e.g. `adb logcat -d | grep -i hiddenapi | grep -E "com.example.niap|com.android.niap"`). Any `denied` line is a test failure; `Accessing hidden ...` warnings must be removed before submission.
 6. **JVM unit tests are not enough.** They do not enforce hidden-API restrictions or use the platform TLS stack. Any change touching platform TLS/crypto objects (`SSLSession`, `SSLSocket`, `SSLEngine`, JCA providers, KeyStore) is only "done" after it has been verified on a stock-policy device (e.g. with `tools/tls-lab-repro`).
 
-> The OS-Level track (platform patches built into the OS image, and platform-signed privileged code such as `cert-manager-system`) is the only place where platform-private APIs may be used. If shared code (e.g. `cert-lib`) needs a platform-private path for the OS-Level track, isolate it behind an explicit runtime check with a public-API fallback, and verify both on a stock-policy device and on the patched build.
+> The OS-Level track is the only place where platform-private APIs may be used. That means platform patches built into the OS image, and privileged code built into the image with the platform certificate. A `cert-manager-system` installed with `adb push` is debug-signed and does not count (see §10). If shared code (e.g. `cert-lib`) needs a platform-private path for the OS-Level track, isolate it behind an explicit runtime check with a public-API fallback, and verify both on a stock-policy device and on the patched build.
 
 **Hidden-API guard**: Two automated checks enforce these rules across the four app-level modules (`cert-lib`, `cert-manager`, `validator-test-app`, `cert-test-app`). Run the static source scanner with `tools/check-no-hidden-api.sh` (per-line exemptions require `// hidden-api-check: allow <reason>` and are printed in the report), and run Android Lint with `PrivateApi`/`DiscouragedPrivateApi`/`SoonBlockedPrivateApi`/`BlockedPrivateApi` set to errors via:
 ```bash
