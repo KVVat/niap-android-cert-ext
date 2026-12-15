@@ -9,7 +9,8 @@
 #   2. Device connected over USB (adb devices shows it)
 #
 # Usage:
-#   tools/tls-lab-repro/run_os_matrix.sh
+#   SERIAL=33171FDJH000F7 tools/tls-lab-repro/run_os_matrix.sh
+#   # (or omit SERIAL if only one adb device is connected)
 #
 # Environment variables:
 #   ADB           Path to adb (default: adb)

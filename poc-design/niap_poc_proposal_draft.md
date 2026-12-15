@@ -33,7 +33,7 @@ Allow enterprise applications to opt into strict X.509 certificate chain and rev
 
 ## 2. Conscrypt-Only CT-Pattern Design
 
-On Android 26Q2 (`stallion-trunk_staging-userdebug`), `RELEASE_CONSCRYPT_NSC=true`, so `external/conscrypt/nsc` (`framework-conscrypt-nsc`) is active and `frameworks/base/packages/NetworkSecurityConfig` is disabled. All changes live inside `external/conscrypt` (plus a 1-file aconfig enablement in `build/release` for `trunk_staging`), with **zero modifications to `frameworks/base` or `libcore`**.
+On Android 26Q2 (`shiba-trunk_staging-userdebug`), `RELEASE_CONSCRYPT_NSC=true`, so `external/conscrypt/nsc` (`framework-conscrypt-nsc`) is active and `frameworks/base/packages/NetworkSecurityConfig` is disabled. All changes live inside `external/conscrypt` (plus a 1-file aconfig enablement in `build/release` for `trunk_staging`), with **zero modifications to `frameworks/base` or `libcore`**.
 
 Rather than duplicating validation logic in `NetworkSecurityTrustManager`, the implementation reuses `TrustManagerImpl.verifyChain()` along the exact same policy path used by Certificate Transparency:
 

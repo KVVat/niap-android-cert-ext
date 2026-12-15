@@ -1,10 +1,10 @@
 # Strict Certificate Profile (`android-strict-cert`) Patches for Android 26Q2
 
-This directory contains the minimal, Conscrypt-only patch series implementing `<security-profile name="android-strict-cert"/>` and `<crl-domains>` in Android 26Q2 (`stallion-trunk_staging-userdebug`).
+This directory contains the minimal, Conscrypt-only patch series implementing `<security-profile name="android-strict-cert"/>` and `<crl-domains>` in Android 26Q2 (`shiba-trunk_staging-userdebug`).
 
 ## Key Architecture Findings
 
-- **`RELEASE_CONSCRYPT_NSC=true`** on `stallion-trunk_staging-userdebug`: `frameworks/base/packages/NetworkSecurityConfig` is disabled (`enabled: false`), and `external/conscrypt/nsc` is the active Network Security Config implementation.
+- **`RELEASE_CONSCRYPT_NSC=true`** on `shiba-trunk_staging-userdebug` (and `stallion-trunk_staging-userdebug`): `frameworks/base/packages/NetworkSecurityConfig` is disabled (`enabled: false`), and `external/conscrypt/nsc` is the active Network Security Config implementation.
 - **Conscrypt-only change set**: zero modifications to `frameworks/base` or `libcore`.
 - **EST decoupled**: all EST client enrollment / remote signing code has been split onto branch `feature/est-enrollment` (`poc_patch_est/`). Out-of-band CRL fetching uses its own minimal AIDL interface (`android.security.net.config.crl.ICrlFetcher`).
 - **Aconfig-gated**: all behavior is gated behind `com.android.org.conscrypt.net.flags.strict_cert_profile`, enabled in `trunk_staging` by `build_release.patch`.
@@ -35,12 +35,12 @@ git am <repo>/poc_patch_strict_cert/build_release.patch
 ```bash
 cd <platform-tree>
 source build/envsetup.sh
-lunch stallion-trunk_staging-userdebug
+lunch shiba-trunk_staging-userdebug
 m dist
 ```
 
-After flashing the device and installing `cert-manager-system` (which exports `CrlFetcherService` for `android.security.net.config.crl.FETCH_CRL`), run the 13-case OS verification matrix from this repository:
+After flashing `shiba` (e.g. via `cli-flash-station`) and installing `cert-manager-system` (which exports `CrlFetcherService` for `android.security.net.config.crl.FETCH_CRL`), run the 13-case OS verification matrix from this repository:
 
 ```bash
-tools/tls-lab-repro/run_os_matrix.sh
+SERIAL=33171FDJH000F7 tools/tls-lab-repro/run_os_matrix.sh
 ```
