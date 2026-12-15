@@ -122,6 +122,7 @@ To guarantee that no unapproved TLS 1.3 suite can be negotiated:
   * Signed with a non-compliant algorithm or key size
 
 ### 3.2 Opt-In HTTP CRL Mode (`<crl-domains>`)
+* **No Platform Changes Required**: CRL checking runs entirely inside `cert-lib` on stock Android; it requires no changes to Conscrypt or to the Android platform. It uses only public SDK APIs (`java.net.HttpURLConnection` to fetch, `CertificateFactory.generateCRL` and `X509CRL.verify` to parse and verify, `android.security.NetworkSecurityPolicy.isCleartextTrafficPermitted` to honor the app's cleartext policy) and was verified on a stock-policy Android 17 device. The only app-side requirement is that the app's own `network_security_config.xml` permits cleartext HTTP for the declared CRL hosts.
 * **Intended Scope**: Opt-in CRL checking is designed for **corporate/enterprise applications** communicating with servers whose PKI publishes HTTP CRLs on known, administrator-controlled hosts. It is disabled by default so general apps make no outbound cleartext requests.
 * **Configuration**: Declare the permitted CRL hosts in `res/xml/niap_security_config.xml`:
   ```xml
