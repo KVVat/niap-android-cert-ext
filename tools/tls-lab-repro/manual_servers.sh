@@ -6,6 +6,7 @@
 #
 # Usage:
 #   manual_servers.sh start|stop|status
+#   manual_servers.sh crl-start <case>|crl-stop|crl-status|crl-list
 #
 # Environment variables:
 #   SERIAL             Android device serial (default: single connected adb device;
@@ -17,6 +18,8 @@
 #   REGEN_PKI          Set to 1 to force regenerating PKI (default: 0)
 #   KEEP_DEVICE_FILES  Set to 1 to keep pushed CA/PKCS#12 on device on stop (default: 0)
 #   BASE_PORT          Starting TCP port for scenarios +0..+12 (default: 9443)
+#   CRL_TLS_PORT       TLS port for manual CRL scenario (default: 9460; coexists with 9443..9455)
+#   CRL_HTTP_PORT      HTTP CRL server port for manual CRL scenario (default: 9470)
 #   NO_ADB             Set to 1 to skip adb reverse/push/keep-alive/cleanup (default: 0)
 #   MANUAL_DIR         State/logs directory (default: <script_dir>/out/manual)
 set -euo pipefail
@@ -37,15 +40,22 @@ PKI_DIR="${PKI_DIR:-$SCRIPT_DIR/out/pki}"
 REGEN_PKI="${REGEN_PKI:-0}"
 KEEP_DEVICE_FILES="${KEEP_DEVICE_FILES:-0}"
 BASE_PORT="${BASE_PORT:-9443}"
+CRL_TLS_PORT="${CRL_TLS_PORT:-9460}"
+CRL_HTTP_PORT="${CRL_HTTP_PORT:-9470}"
+CRL_EXPECTED_FILE="${CRL_EXPECTED_FILE:-$SCRIPT_DIR/expected_crl.tsv}"
 NO_ADB="${NO_ADB:-0}"
 MANUAL_DIR="${MANUAL_DIR:-$SCRIPT_DIR/out/manual}"
 LOG_DIR="$MANUAL_DIR/logs"
 PIDS_FILE="$MANUAL_DIR/pids"
 KEEPALIVE_PID_FILE="$MANUAL_DIR/keepalive.pid"
 KEEPALIVE_LOG="$LOG_DIR/keepalive.log"
+CRL_MANUAL_DIR="$MANUAL_DIR/crl"
+CRL_SERVE_DIR="$CRL_MANUAL_DIR/serve"
+CRL_STATE_FILE="$CRL_MANUAL_DIR/state"
 
 DEVICE_CA_PATH="/sdcard/Download/niap-lab-ca.der"
 DEVICE_P12_PATH="/sdcard/Download/niap-lab-client.p12"
+DEVICE_CRL_CA_PATH="/sdcard/Download/niap-lab-crl-ca.der"
 
 SCENARIO_OFFSETS=(0 1 2 3 4 5 6 7 8 9 10 11 12)
 SCENARIO_LABELS=(
@@ -81,10 +91,11 @@ SCENARIO_EXPECTED=(
 
 usage() {
   echo "Usage: $0 start|stop|status" >&2
+  echo "       $0 crl-start <case>|crl-stop|crl-status|crl-list" >&2
   exit 2
 }
 
-if [ "$#" -ne 1 ]; then
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
   usage
 fi
 
@@ -375,9 +386,266 @@ cmd_status() {
   fi
 }
 
+# -----------------------------------------------------------------------------
+# Manual CRL scenario mode (coexists with 9443..9455 using CRL_TLS_PORT=9460)
+# -----------------------------------------------------------------------------
+
+cmd_crl_list() {
+  if [ ! -f "$CRL_EXPECTED_FILE" ]; then
+    echo "ERROR: CRL scenario table not found: $CRL_EXPECTED_FILE" >&2
+    exit 1
+  fi
+  printf '%-28s  %-12s  %-8s  %s\n' "CASE" "CRL_DOMAINS" "EXPECTED" "NOTES"
+  printf '%-28s  %-12s  %-8s  %s\n' "----------------------------" "------------" "--------" "-----------------------------------------------------"
+  local line_no=0 c_name c_prof c_rcrl c_icrl c_dom c_args c_exp c_notes
+  while IFS=$'\t' read -r c_name c_prof c_rcrl c_icrl c_dom c_args c_exp c_notes; do
+    line_no=$((line_no + 1))
+    [ "$line_no" -eq 1 ] && continue
+    [ -z "${c_name:-}" ] && continue
+    case "$c_name" in \#*) continue ;; esac
+    printf '%-28s  %-12s  %-8s  %s\n' "$c_name" "$c_dom" "$c_exp" "$c_notes"
+  done < "$CRL_EXPECTED_FILE"
+}
+
+cmd_crl_stop() {
+  if [ "$NO_ADB" != "1" ] && [ -z "$SERIAL" ]; then
+    local devices count
+    devices="$("$ADB" devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}' || true)"
+    count="$(printf '%s\n' "$devices" | awk 'NF{c++} END{print c+0}')"
+    if [ "$count" -eq 1 ]; then
+      SERIAL="$devices"
+    fi
+  fi
+
+  local s_tls_port="$CRL_TLS_PORT"
+  local s_http_port="$CRL_HTTP_PORT"
+  if [ -f "$CRL_STATE_FILE" ]; then
+    local key val
+    while IFS='=' read -r key val; do
+      case "$key" in
+        TLS_PID)   kill_pid_tree "$val" ;;
+        HTTP_PID)  kill_pid_tree "$val" ;;
+        TLS_PORT)  [ -n "$val" ] && s_tls_port="$val" ;;
+        HTTP_PORT) [ -n "$val" ] && s_http_port="$val" ;;
+      esac
+    done < "$CRL_STATE_FILE"
+    rm -f "$CRL_STATE_FILE"
+  fi
+  rm -rf "$CRL_SERVE_DIR"
+
+  if [ "$NO_ADB" != "1" ] && [ -n "$SERIAL" ]; then
+    "$ADB" -s "$SERIAL" reverse --remove "tcp:$s_tls_port" >/dev/null 2>&1 || true
+    "$ADB" -s "$SERIAL" reverse --remove "tcp:$s_http_port" >/dev/null 2>&1 || true
+    if [ "$KEEP_DEVICE_FILES" != "1" ]; then
+      "$ADB" -s "$SERIAL" shell rm -f "$DEVICE_CRL_CA_PATH" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  echo "Stopped manual CRL test servers (ports $s_tls_port / $s_http_port)."
+}
+
+cmd_crl_start() {
+  local target_case="${1:-}"
+  if [ -z "$target_case" ]; then
+    echo "ERROR: crl-start requires a <case> name. Available cases:" >&2
+    cmd_crl_list >&2
+    exit 2
+  fi
+  if [ ! -f "$CRL_EXPECTED_FILE" ]; then
+    echo "ERROR: CRL scenario table not found: $CRL_EXPECTED_FILE" >&2
+    exit 1
+  fi
+  if ! command -v "$O" >/dev/null 2>&1; then
+    echo "ERROR: OpenSSL binary not found: $O" >&2
+    exit 1
+  fi
+
+  # Look up scenario in expected_crl.tsv.
+  local found=0 line_no=0
+  local c_name c_prof c_rcrl c_icrl c_dom c_args c_exp c_notes
+  local cert_profile="" root_crl="" inter_crl="" crl_domains="" args_tmpl="" expected="" notes=""
+  while IFS=$'\t' read -r c_name c_prof c_rcrl c_icrl c_dom c_args c_exp c_notes; do
+    line_no=$((line_no + 1))
+    [ "$line_no" -eq 1 ] && continue
+    [ -z "${c_name:-}" ] && continue
+    case "$c_name" in \#*) continue ;; esac
+    if [ "$c_name" = "$target_case" ]; then
+      found=1
+      cert_profile="$c_prof"
+      root_crl="$c_rcrl"
+      inter_crl="$c_icrl"
+      crl_domains="$c_dom"
+      args_tmpl="$c_args"
+      expected="$c_exp"
+      notes="$c_notes"
+      break
+    fi
+  done < "$CRL_EXPECTED_FILE"
+
+  if [ "$found" -ne 1 ]; then
+    echo "ERROR: Unknown CRL case '$target_case'. Available cases:" >&2
+    cmd_crl_list >&2
+    exit 2
+  fi
+
+  resolve_serial
+
+  # Stop any previously running manual CRL scenario first.
+  if [ -f "$CRL_STATE_FILE" ]; then
+    cmd_crl_stop >/dev/null 2>&1 || true
+  fi
+
+  if port_is_busy "$CRL_TLS_PORT"; then
+    echo "ERROR: CRL_TLS_PORT $CRL_TLS_PORT is already in use." >&2
+    exit 1
+  fi
+  if [ "$root_crl" != "OFF" ] && [ "$inter_crl" != "OFF" ] && port_is_busy "$CRL_HTTP_PORT"; then
+    echo "ERROR: CRL_HTTP_PORT $CRL_HTTP_PORT is already in use." >&2
+    exit 1
+  fi
+
+  local crl_pki="$PKI_DIR/crl"
+  if [ "$REGEN_PKI" = "1" ] || [ ! -f "$crl_pki/root.der" ] || [ ! -f "$crl_pki/inter-good.crl" ]; then
+    echo "Generating PKI (including 3-tier CRL PKI on port $CRL_HTTP_PORT) in $PKI_DIR..."
+    OPENSSL="$O" CRL_PORT="$CRL_HTTP_PORT" "$SCRIPT_DIR/gen_pki.sh" "$PKI_DIR" >/dev/null
+  fi
+
+  mkdir -p "$LOG_DIR" "$CRL_MANUAL_DIR" "$CRL_SERVE_DIR"
+
+  local s_cert s_key s_chain
+  if [ "$cert_profile" = "nocrl" ]; then
+    s_cert="$crl_pki/leaf-nocrl.crt"
+    s_key="$crl_pki/leaf-nocrl.key"
+    s_chain="$crl_pki/inter-nocrl.crt"
+  else
+    s_cert="$crl_pki/leaf.crt"
+    s_key="$crl_pki/leaf.key"
+    s_chain="$crl_pki/inter.crt"
+  fi
+
+  local s_args=("-cert_chain" "$s_chain")
+  if [ -n "$args_tmpl" ] && [ "$args_tmpl" != "-" ]; then
+    local args_expanded="${args_tmpl//\{\{CRL_PKI\}\}/$crl_pki}"
+    local extra_s_args=()
+    eval "extra_s_args=($args_expanded)"
+    s_args=("${s_args[@]}" "${extra_s_args[@]}")
+  fi
+
+  local tls_log="$LOG_DIR/crl-$CRL_TLS_PORT-$target_case.log"
+  local http_log="$LOG_DIR/crl-$CRL_HTTP_PORT-http.log"
+  local tls_pid="" http_pid=""
+
+  if command -v stdbuf >/dev/null 2>&1; then
+    nohup stdbuf -oL "$O" s_server -accept "$CRL_TLS_PORT" \
+      -cert "$s_cert" -key "$s_key" -www "${s_args[@]}" \
+      >"$tls_log" 2>&1 </dev/null &
+    tls_pid=$!
+  elif [ "$(uname -s)" = "Darwin" ] && command -v script >/dev/null 2>&1; then
+    nohup script -q /dev/null "$O" s_server -accept "$CRL_TLS_PORT" \
+      -cert "$s_cert" -key "$s_key" -www "${s_args[@]}" \
+      >"$tls_log" 2>&1 </dev/null &
+    tls_pid=$!
+  else
+    nohup "$O" s_server -accept "$CRL_TLS_PORT" \
+      -cert "$s_cert" -key "$s_key" -www "${s_args[@]}" \
+      >"$tls_log" 2>&1 </dev/null &
+    tls_pid=$!
+  fi
+
+  if [ "$root_crl" != "OFF" ] && [ "$inter_crl" != "OFF" ]; then
+    rm -f "$CRL_SERVE_DIR/root.crl" "$CRL_SERVE_DIR/inter.crl"
+    cp "$crl_pki/$root_crl" "$CRL_SERVE_DIR/root.crl"
+    cp "$crl_pki/$inter_crl" "$CRL_SERVE_DIR/inter.crl"
+    nohup python3 -m http.server "$CRL_HTTP_PORT" --bind 127.0.0.1 --directory "$CRL_SERVE_DIR" \
+      >"$http_log" 2>&1 </dev/null &
+    http_pid=$!
+  fi
+
+  sleep 0.5
+  if ! kill -0 "$tls_pid" 2>/dev/null; then
+    echo "ERROR: CRL TLS server exited early. Log:" >&2
+    cat "$tls_log" >&2 || true
+    kill_pid_tree "$http_pid"
+    exit 1
+  fi
+  if [ -n "$http_pid" ] && ! kill -0 "$http_pid" 2>/dev/null; then
+    echo "ERROR: CRL HTTP server exited early. Log:" >&2
+    cat "$http_log" >&2 || true
+    kill_pid_tree "$tls_pid"
+    exit 1
+  fi
+
+  cat > "$CRL_STATE_FILE" <<EOF
+CASE=$target_case
+TLS_PID=$tls_pid
+HTTP_PID=$http_pid
+TLS_PORT=$CRL_TLS_PORT
+HTTP_PORT=$CRL_HTTP_PORT
+CRL_DOMAINS=$crl_domains
+EXPECTED=$expected
+EOF
+
+  if [ "$NO_ADB" != "1" ]; then
+    "$ADB" -s "$SERIAL" reverse "tcp:$CRL_TLS_PORT" "tcp:$CRL_TLS_PORT" >/dev/null
+    "$ADB" -s "$SERIAL" reverse "tcp:$CRL_HTTP_PORT" "tcp:$CRL_HTTP_PORT" >/dev/null
+    "$ADB" -s "$SERIAL" push "$crl_pki/root.der" "$DEVICE_CRL_CA_PATH" >/dev/null
+  fi
+
+  echo "Started manual CRL scenario: $target_case"
+  echo "  TLS URL:     https://localhost:$CRL_TLS_PORT/ (pid=$tls_pid, log=$tls_log)"
+  if [ -n "$http_pid" ]; then
+    echo "  CRL HTTP:    http://localhost:$CRL_HTTP_PORT/ (pid=$http_pid, root=$root_crl, inter=$inter_crl)"
+  else
+    echo "  CRL HTTP:    (not started — unreachable scenario)"
+  fi
+  echo "  crl_domains: $crl_domains"
+  echo "  Expected:    $expected ($notes)"
+  if [ "$NO_ADB" != "1" ]; then
+    echo "  CRL Root CA: $DEVICE_CRL_CA_PATH (device $SERIAL)"
+  fi
+}
+
+cmd_crl_status() {
+  echo "=== Manual CRL scenario ($CRL_STATE_FILE) ==="
+  if [ ! -f "$CRL_STATE_FILE" ]; then
+    echo "  (not running)"
+  else
+    local key val s_case="" s_tpid="" s_hpid="" s_tport="$CRL_TLS_PORT" s_hport="$CRL_HTTP_PORT" s_dom="" s_exp=""
+    while IFS='=' read -r key val; do
+      case "$key" in
+        CASE)        s_case="$val" ;;
+        TLS_PID)     s_tpid="$val" ;;
+        HTTP_PID)    s_hpid="$val" ;;
+        TLS_PORT)    s_tport="$val" ;;
+        HTTP_PORT)   s_hport="$val" ;;
+        CRL_DOMAINS) s_dom="$val" ;;
+        EXPECTED)    s_exp="$val" ;;
+      esac
+    done < "$CRL_STATE_FILE"
+    local t_state="DEAD" h_state="OFF"
+    if [ -n "$s_tpid" ] && kill -0 "$s_tpid" 2>/dev/null; then t_state="RUNNING"; fi
+    if [ -n "$s_hpid" ]; then
+      if kill -0 "$s_hpid" 2>/dev/null; then h_state="RUNNING"; else h_state="DEAD"; fi
+    fi
+    echo "  case=$s_case expected=$s_exp crl_domains=$s_dom"
+    echo "  TLS  port=$s_tport pid=${s_tpid:-none} state=$t_state"
+    echo "  HTTP port=$s_hport pid=${s_hpid:-none} state=$h_state"
+  fi
+
+  if [ "$NO_ADB" != "1" ]; then
+    resolve_serial
+    echo "=== adb reverse --list (device $SERIAL) ==="
+    "$ADB" -s "$SERIAL" reverse --list || true
+  fi
+}
+
 case "$1" in
-  start)  cmd_start ;;
-  stop)   cmd_stop ;;
-  status) cmd_status ;;
-  *)      usage ;;
+  start)      [ "$#" -eq 1 ] || usage; cmd_start ;;
+  stop)       [ "$#" -eq 1 ] || usage; cmd_stop ;;
+  status)     [ "$#" -eq 1 ] || usage; cmd_status ;;
+  crl-start)  [ "$#" -eq 2 ] || usage; cmd_crl_start "$2" ;;
+  crl-stop)   [ "$#" -eq 1 ] || usage; cmd_crl_stop ;;
+  crl-status) [ "$#" -eq 1 ] || usage; cmd_crl_status ;;
+  crl-list)   [ "$#" -eq 1 ] || usage; cmd_crl_list ;;
+  *)          usage ;;
 esac
