@@ -36,11 +36,19 @@ git am <repo>/poc_patch_strict_cert/build_release.patch
 cd <platform-tree>
 source build/envsetup.sh
 lunch shiba-trunk_staging-userdebug
-m dist
+m
+# Package for flashing (the m dist output cannot be installed on Android 17 custom builds):
+mkdir -p ~/pack_work && cd ~/pack_work
+~/AndroidStudioProjects/cli-flash-station/dist/bin/flash-station pack \
+  --dir <platform-tree>/out/target/product/shiba -o ~/pack_work/<yyyyMMdd>_shiba_<purpose>.zip
 ```
 
-After flashing `shiba` (e.g. via `cli-flash-station`) and installing `cert-manager-system` (which exports `CrlFetcherService` for `android.security.net.config.crl.FETCH_CRL`), run the 13-case OS verification matrix from this repository:
+After flashing `shiba` with `cli-flash-station` (see `AGENTS.md` §8 on `main`: package the build with `flash-station pack`, never the `m dist` output), install `cert-manager-system` as a privileged system app. It exports `CrlFetcherService` for `android.security.net.config.crl.FETCH_CRL`. The exact `adb` steps are in the header of `tools/tls-lab-repro/run_os_matrix.sh`: `disable-verity`, `remount`, push to `/system/priv-app/CertManagerSystem/`, then reboot. Unlock the device once after the reboot, then run the 13-case OS verification matrix from this repository:
 
 ```bash
 SERIAL=33171FDJH000F7 tools/tls-lab-repro/run_os_matrix.sh
 ```
+
+Result on 2026-12-15 (`shiba`, `CP2A.260805.005` userdebug with these patches, stock hidden-API policy): **13 / 13 passed**. Every failure case is rejected for its intended reason (CRL revocation of leaf and intermediate, chain strength, AKID/SKID/KU, prohibited wildcard, undeclared CRL domain, unreachable CRL). The success cases complete over TLS 1.3, including one with a stapled OCSP response plus CRLs. The run logged no hidden-API accesses from `cert-manager-system` or `strict-browser-app`.
+
+`cert-manager-system` implements the `ICrlFetcher` binder by hand (same descriptor and transaction layout) instead of bundling the AIDL-generated class. The Conscrypt APEX ships `android.security.net.config.crl.ICrlFetcher` on the boot class path, so an app-bundled copy resolves to the hidden platform class and is blocked (`NoSuchMethodError` on `Stub.<init>`). For a platform proposal, the fetcher should be a system service instead (see the packaging note above).

@@ -4,9 +4,16 @@
 # and cert-manager-system's CrlFetcherService.
 #
 # Prerequisites on the target device (after flashing the patched OS build):
-#   1. cert-manager-system installed as a privileged system app
-#      (e.g. /system_ext/priv-app/CertManagerGoogle/CertManagerGoogle.apk)
-#   2. Device connected over USB (adb devices shows it)
+#   1. cert-manager-system installed as a privileged system app:
+#        adb root && adb disable-verity && adb reboot
+#        adb root && adb remount
+#        adb shell mkdir -p /system/priv-app/CertManagerSystem
+#        adb push cert-manager-system/build/outputs/apk/debug/cert-manager-system-debug.apk \
+#          /system/priv-app/CertManagerSystem/CertManagerSystem.apk
+#        adb reboot
+#   2. The user has unlocked the device once after the last boot (strict-browser-app
+#      is not direct-boot aware); the script stops with an error otherwise.
+#   3. Device connected over USB (adb devices shows it)
 #
 # Usage:
 #   SERIAL=33171FDJH000F7 tools/tls-lab-repro/run_os_matrix.sh
@@ -152,7 +159,7 @@ while IFS=$'\t' read -r CASE HOST CERT_T KEY_T CHAIN_T ROOT_CRL INTER_CRL ARGS_T
   fi
 
   stop_tls_server
-  S_ARGS=(-accept "127.0.0.1:$PORT" -cert "$CERT" -key "$KEY" -cert_chain "$CHAIN" -WWW)
+  S_ARGS=(-accept "127.0.0.1:$PORT" -cert "$CERT" -key "$KEY" -cert_chain "$CHAIN" -www)
   if [ -n "$ARGS_EXP" ] && [ "$ARGS_EXP" != "-" ]; then
     eval "EXTRA_S=($ARGS_EXP)"
     S_ARGS+=("${EXTRA_S[@]}")
@@ -171,7 +178,7 @@ while IFS=$'\t' read -r CASE HOST CERT_T KEY_T CHAIN_T ROOT_CRL INTER_CRL ARGS_T
 
   RESULT_LINE=""
   for _ in $(seq 1 "$WAIT_STEPS"); do
-    RESULT_LINE="$("${ADB_CMD[@]}" logcat -d -s StrictBrowser:I StrictBrowser:E 2>/dev/null | grep -E "RESULT=(SUCCESS|FAIL)" | tail -n 1 || true)"
+    RESULT_LINE="$("${ADB_CMD[@]}" logcat -d -s StrictBrowser:I 2>/dev/null | grep -E "RESULT=(SUCCESS|FAIL)" | tail -n 1 || true)"
     if [ -n "$RESULT_LINE" ]; then
       break
     fi

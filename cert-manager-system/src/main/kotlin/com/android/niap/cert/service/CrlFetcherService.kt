@@ -18,9 +18,11 @@ package com.android.niap.cert.service
 
 import android.app.Service
 import android.content.Intent
+import android.os.Binder
 import android.os.IBinder
+import android.os.Parcel
 import android.os.ParcelFileDescriptor
-import android.security.net.config.crl.ICrlFetcher
+import android.os.Parcelable
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
@@ -32,7 +34,14 @@ import java.security.cert.X509CRL
 import java.util.Date
 
 /**
- * Dedicated out-of-band CRL fetcher service implementing {@link ICrlFetcher}, decoupled from EST.
+ * Dedicated out-of-band CRL fetcher service for the `android.security.net.config.crl.ICrlFetcher`
+ * binder interface used by the patched Network Security Config in Conscrypt, decoupled from EST.
+ *
+ * The binder is implemented by hand instead of extending the AIDL-generated `ICrlFetcher.Stub`:
+ * the Conscrypt APEX already ships `android.security.net.config.crl.ICrlFetcher` on the boot
+ * class path, so an app-bundled copy of that class resolves to the platform class, whose members
+ * are hidden API and are blocked for this app (NoSuchMethodError on `Stub.<init>`). The descriptor
+ * and transaction layout below match the AIDL definition `ParcelFileDescriptor fetchCrl(String url)`.
  *
  * Validates that the downloaded payload parses as an X.509 CRL, enforces a 5 MiB size limit and
  * 5-second timeouts, caches per-URL until {@code nextUpdate}, and returns a read-only
@@ -44,22 +53,52 @@ class CrlFetcherService : Service() {
         private const val CONNECT_TIMEOUT_MS = 5000
         private const val READ_TIMEOUT_MS = 5000
         private const val MAX_CRL_BYTES = 5 * 1024 * 1024 // 5 MiB
+
+        /** Interface descriptor of `android.security.net.config.crl.ICrlFetcher`. */
+        private const val DESCRIPTOR = "android.security.net.config.crl.ICrlFetcher"
+
+        /** `fetchCrl` is the first (and only) method of the AIDL interface. */
+        private const val TRANSACTION_FETCH_CRL = IBinder.FIRST_CALL_TRANSACTION
     }
 
-    private val binder = object : ICrlFetcher.Stub() {
-        override fun fetchCrl(url: String?): ParcelFileDescriptor? {
-            if (url.isNullOrBlank()) return null
-            val lower = url.lowercase()
-            if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
-                Log.w(TAG, "Rejecting non-HTTP(S) CRL URL: $url")
-                return null
+    private val binder = object : Binder() {
+        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+            return when (code) {
+                IBinder.INTERFACE_TRANSACTION -> {
+                    reply?.writeString(DESCRIPTOR)
+                    true
+                }
+                TRANSACTION_FETCH_CRL -> {
+                    data.enforceInterface(DESCRIPTOR)
+                    val result = fetchCrl(data.readString())
+                    if (reply != null) {
+                        reply.writeNoException()
+                        if (result != null) {
+                            reply.writeInt(1)
+                            result.writeToParcel(reply, Parcelable.PARCELABLE_WRITE_RETURN_VALUE)
+                        } else {
+                            reply.writeInt(0)
+                        }
+                    }
+                    true
+                }
+                else -> super.onTransact(code, data, reply, flags)
             }
-            return try {
-                downloadAndCacheCrl(url)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to fetch CRL for $url: ${e.message}", e)
-                null
-            }
+        }
+    }
+
+    private fun fetchCrl(url: String?): ParcelFileDescriptor? {
+        if (url.isNullOrBlank()) return null
+        val lower = url.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+            Log.w(TAG, "Rejecting non-HTTP(S) CRL URL: $url")
+            return null
+        }
+        return try {
+            downloadAndCacheCrl(url)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to fetch CRL for $url: ${e.message}", e)
+            null
         }
     }
 
