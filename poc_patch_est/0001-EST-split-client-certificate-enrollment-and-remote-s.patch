@@ -1,0 +1,1047 @@
+From e758484007f364852e87364a9c179c47d919d37e Mon Sep 17 00:00:00 2001
+From: Koki Watanabe <wkouki@google.com>
+Date: Tue, 15 Dec 2026 04:46:38 +0000
+Subject: [PATCH] EST: split client certificate enrollment and remote signing
+ onto est-enrollment
+
+Change-Id: I1a12c33b414a80f5eb7b1156eeb51d939d2b9bf5
+---
+ Android.bp                                    |  17 +
+ .../src/main/java/org/conscrypt/Platform.java |  19 +
+ .../java/org/conscrypt/SSLParametersImpl.java |  10 +-
+ .../net/config/NetworkSecurityConfig.java     |  27 +-
+ .../config/NetworkSecurityConfigProvider.java |   1 +
+ .../net/config/NetworkSecurityKeyManager.java | 324 ++++++++++++++++++
+ .../security/net/config/RemotePrivateKey.java |  70 ++++
+ .../net/config/RemoteSignatureSpi.java        |  88 +++++
+ .../net/config/RemoteSigningProvider.java     |  38 ++
+ .../security/net/config/XmlConfigSource.java  |   9 +
+ .../cert/manager/IEnrollmentCallback.aidl     |  32 ++
+ .../niap/cert/manager/INiapCertManager.aidl   |  62 ++++
+ .../cert/manager/IRevocationCallback.aidl     |  29 ++
+ .../src/main/java/org/conscrypt/Platform.java |   4 +
+ .../src/main/java/org/conscrypt/Platform.java |  19 +
+ .../org/conscrypt/SSLParametersImpl.java      |  10 +-
+ .../com/android/org/conscrypt/Platform.java   |  19 +
+ 17 files changed, 770 insertions(+), 8 deletions(-)
+ create mode 100644 nsc/src/android/security/net/config/NetworkSecurityKeyManager.java
+ create mode 100644 nsc/src/android/security/net/config/RemotePrivateKey.java
+ create mode 100644 nsc/src/android/security/net/config/RemoteSignatureSpi.java
+ create mode 100644 nsc/src/android/security/net/config/RemoteSigningProvider.java
+ create mode 100644 nsc/src/com/android/niap/cert/manager/IEnrollmentCallback.aidl
+ create mode 100644 nsc/src/com/android/niap/cert/manager/INiapCertManager.aidl
+ create mode 100644 nsc/src/com/android/niap/cert/manager/IRevocationCallback.aidl
+
+diff --git a/Android.bp b/Android.bp
+index 2983d9128..0a2a27711 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -667,6 +667,7 @@ java_sdk_library {
+     static_libs: [
+         "android.security.flags-aconfig-java-export",
+         "conscrypt-crl-fetcher-aidl",
++        "niap-cert-manager-aidl",
+     ],
+     jarjar_rules: "conscrypt-nsc-jarjar-rules.txt",
+ 
+@@ -678,6 +679,7 @@ java_sdk_library {
+     permitted_packages: [
+         "android.security",
+         "com.android.org.conscrypt.net.flags",
++        "com.android.niap.cert.manager",
+     ],
+     aconfig_declarations: [
+         "networksecurity-aconfig-flags",
+@@ -1145,3 +1147,18 @@ java_library {
+         "com.android.conscrypt",
+     ],
+ }
++
++java_library {
++    name: "niap-cert-manager-aidl",
++    srcs: [
++        "nsc/src/com/android/niap/cert/manager/**/*.aidl",
++    ],
++    aidl: {
++        local_include_dirs: ["nsc/src"],
++    },
++    sdk_version: "28",
++    min_sdk_version: "28",
++    apex_available: [
++        "com.android.conscrypt",
++    ],
++}
+diff --git a/android/src/main/java/org/conscrypt/Platform.java b/android/src/main/java/org/conscrypt/Platform.java
+index b28c6d327..7d4d4d183 100644
+--- a/android/src/main/java/org/conscrypt/Platform.java
++++ b/android/src/main/java/org/conscrypt/Platform.java
+@@ -978,4 +978,23 @@ final public class Platform {
+     public static boolean isSdkGreater(int sdk) {
+         return Build.VERSION.SDK_INT > sdk;
+     }
++
++    public static javax.net.ssl.X509KeyManager wrapKeyManager(javax.net.ssl.X509KeyManager km) {
++        if (km == null) {
++            return null;
++        }
++        try {
++            Class<?> clazz = Class.forName("android.security.net.config.NetworkSecurityKeyManager");
++            if (clazz.isInstance(km)) {
++                return km;
++            }
++            java.lang.reflect.Constructor<?> constructor = clazz.getConstructor(javax.net.ssl.X509KeyManager.class);
++            return (javax.net.ssl.X509KeyManager) constructor.newInstance(km);
++        } catch (ClassNotFoundException e) {
++            return km;
++        } catch (Exception e) {
++            android.util.Log.e("Conscrypt", "Failed to wrap KeyManager", e);
++            return km;
++        }
++    }
+ }
+diff --git a/common/src/main/java/org/conscrypt/SSLParametersImpl.java b/common/src/main/java/org/conscrypt/SSLParametersImpl.java
+index b401ead06..5594da4de 100644
+--- a/common/src/main/java/org/conscrypt/SSLParametersImpl.java
++++ b/common/src/main/java/org/conscrypt/SSLParametersImpl.java
+@@ -136,12 +136,12 @@ final class SSLParametersImpl implements Cloneable {
+         this.clientSessionContext = clientSessionContext;
+         // initialize key managers
+         if (kms == null) {
+-            x509KeyManager = getDefaultX509KeyManager();
++            x509KeyManager = wrapKeyManager(getDefaultX509KeyManager());
+             // There's no default PSK key manager
+             pskKeyManager = null;
+             spake2PlusKeyManager = null;
+         } else {
+-            x509KeyManager = findFirstX509KeyManager(kms);
++            x509KeyManager = wrapKeyManager(findFirstX509KeyManager(kms));
+             pskKeyManager = findFirstPSKKeyManager(kms);
+             spake2PlusKeyManager = findFirstSpake2PlusKeyManager(kms);
+             if (spake2PlusKeyManager != null) {
+@@ -213,7 +213,7 @@ final class SSLParametersImpl implements Cloneable {
+                               SSLParametersImpl sslParams) {
+         this.clientSessionContext = clientSessionContext;
+         this.serverSessionContext = serverSessionContext;
+-        this.x509KeyManager = x509KeyManager;
++        this.x509KeyManager = wrapKeyManager(x509KeyManager);
+         this.pskKeyManager = pskKeyManager;
+         this.x509TrustManager = x509TrustManager;
+         this.getNetworkSecurityPolicy = getNetworkSecurityPolicyMethod(x509TrustManager);
+@@ -898,4 +898,8 @@ final class SSLParametersImpl implements Cloneable {
+     boolean isSpake() {
+         return spake2PlusKeyManager != null;
+     }
++
++    private static X509KeyManager wrapKeyManager(X509KeyManager km) {
++        return Platform.wrapKeyManager(km);
++    }
+ }
+diff --git a/nsc/src/android/security/net/config/NetworkSecurityConfig.java b/nsc/src/android/security/net/config/NetworkSecurityConfig.java
+index 28e051cfe..9c0d7fcf8 100644
+--- a/nsc/src/android/security/net/config/NetworkSecurityConfig.java
++++ b/nsc/src/android/security/net/config/NetworkSecurityConfig.java
+@@ -78,6 +78,7 @@ public final class NetworkSecurityConfig {
+     private final int mDomainEncryptionMode;
+     private final boolean mStrictCertProfile;
+     private final Set<Domain> mCrlDomains;
++    private final String mEstServerUrl;
+     private final PinSet mPins;
+     private final List<CertificatesEntryRef> mCertificatesEntryRefs;
+     private Set<TrustAnchor> mAnchors;
+@@ -88,7 +89,7 @@ public final class NetworkSecurityConfig {
+     private NetworkSecurityConfig(boolean cleartextTrafficPermitted, boolean hstsEnforced,
+                                   boolean certificateTransparencyVerificationRequired,
+                                   int domainEncryptionMode, boolean strictCertProfile,
+-                                  Set<Domain> crlDomains, PinSet pins,
++                                  Set<Domain> crlDomains, String estServerUrl, PinSet pins,
+                                   List<CertificatesEntryRef> certificatesEntryRefs) {
+         mCleartextTrafficPermitted = cleartextTrafficPermitted;
+         mHstsEnforced = hstsEnforced;
+@@ -96,6 +97,7 @@ public final class NetworkSecurityConfig {
+         mDomainEncryptionMode = domainEncryptionMode;
+         mStrictCertProfile = strictCertProfile;
+         mCrlDomains = crlDomains;
++        mEstServerUrl = estServerUrl;
+         mPins = pins;
+         mCertificatesEntryRefs = certificatesEntryRefs;
+         // Sort the certificates entry refs so that all entries that override pins come before
+@@ -168,6 +170,10 @@ public final class NetworkSecurityConfig {
+         return mCrlDomains;
+     }
+ 
++    public String getEstServerUrl() {
++        return mEstServerUrl;
++    }
++
+     public PinSet getPins() {
+         return mPins;
+     }
+@@ -345,6 +351,7 @@ public final class NetworkSecurityConfig {
+         private boolean mStrictCertProfile = false;
+         private boolean mStrictCertProfileSet = false;
+         private Set<Domain> mCrlDomains;
++        private String mEstServerUrl;
+         private Builder mParentBuilder;
+ 
+         /**
+@@ -537,6 +544,21 @@ public final class NetworkSecurityConfig {
+             return Collections.emptySet();
+         }
+ 
++        public Builder setEstServerUrl(String estServerUrl) {
++            mEstServerUrl = estServerUrl;
++            return this;
++        }
++
++        private String getEffectiveEstServerUrl() {
++            if (mEstServerUrl != null) {
++                return mEstServerUrl;
++            }
++            if (mParentBuilder != null) {
++                return mParentBuilder.getEffectiveEstServerUrl();
++            }
++            return null;
++        }
++
+         public NetworkSecurityConfig build() {
+             boolean cleartextPermitted = getEffectiveCleartextTrafficPermitted();
+             boolean hstsEnforced = getEffectiveHstsEnforced();
+@@ -556,10 +578,11 @@ public final class NetworkSecurityConfig {
+                 }
+                 entryRefs = filtered;
+             }
++            String estServerUrl = getEffectiveEstServerUrl();
+             return new NetworkSecurityConfig(cleartextPermitted, hstsEnforced,
+                                              certificateTransparencyVerificationRequired,
+                                              domainEncryptionMode, strictCert, crlDomains,
+-                                             pinSet, entryRefs);
++                                             estServerUrl, pinSet, entryRefs);
+         }
+     }
+ }
+diff --git a/nsc/src/android/security/net/config/NetworkSecurityConfigProvider.java b/nsc/src/android/security/net/config/NetworkSecurityConfigProvider.java
+index f89f42e7a..ab58a5585 100644
+--- a/nsc/src/android/security/net/config/NetworkSecurityConfigProvider.java
++++ b/nsc/src/android/security/net/config/NetworkSecurityConfigProvider.java
+@@ -63,6 +63,7 @@ public final class NetworkSecurityConfigProvider extends Provider {
+     public static void install(@NonNull Context context) {
+         ApplicationConfig config = new ApplicationConfig(new ManifestConfigSource(context));
+         ApplicationConfig.setDefaultInstance(config);
++        java.security.Security.insertProviderAt(new RemoteSigningProvider(), 1);
+         int pos = Security.insertProviderAt(new NetworkSecurityConfigProvider(), 1);
+         if (pos != 1) {
+             throw new RuntimeException("Failed to install provider as highest priority provider."
+diff --git a/nsc/src/android/security/net/config/NetworkSecurityKeyManager.java b/nsc/src/android/security/net/config/NetworkSecurityKeyManager.java
+new file mode 100644
+index 000000000..2cd77c3c5
+--- /dev/null
++++ b/nsc/src/android/security/net/config/NetworkSecurityKeyManager.java
+@@ -0,0 +1,324 @@
++/*
++ * Copyright 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.security.net.config;
++
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.ServiceConnection;
++import android.os.Bundle;
++import android.os.IBinder;
++import android.util.Log;
++
++import com.android.niap.cert.manager.IEnrollmentCallback;
++import com.android.niap.cert.manager.INiapCertManager;
++
++import java.net.Socket;
++import java.security.Principal;
++import java.security.PrivateKey;
++import java.security.cert.CertificateFactory;
++import java.security.cert.X509Certificate;
++import java.util.Collections;
++import javax.net.ssl.SSLEngine;
++import javax.net.ssl.X509ExtendedKeyManager;
++import javax.net.ssl.X509KeyManager;
++import java.lang.reflect.Method;
++
++/** @hide */
++public final class NetworkSecurityKeyManager extends X509ExtendedKeyManager {
++    private static final String TAG = "NetworkSecurityKeyManager";
++    private static final Object sLock = new Object();
++    private static INiapCertManager sService = null;
++
++    private final X509KeyManager mDelegate;
++
++    /** @hide */
++    public NetworkSecurityKeyManager(X509KeyManager delegate) {
++        mDelegate = delegate;
++    }
++
++    private static INiapCertManager getService(Context context) {
++        synchronized (sLock) {
++            if (sService != null && sService.asBinder().isBinderAlive()) {
++                return sService;
++            }
++            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
++            final INiapCertManager[] serviceHolder = new INiapCertManager[1];
++            ServiceConnection connection = new ServiceConnection() {
++                @Override
++                public void onServiceConnected(ComponentName name, IBinder binder) {
++                    serviceHolder[0] = INiapCertManager.Stub.asInterface(binder);
++                    latch.countDown();
++                }
++                @Override
++                public void onServiceDisconnected(ComponentName name) {
++                    synchronized (sLock) {
++                        sService = null;
++                    }
++                }
++            };
++            Intent intent = new Intent("com.android.niap.cert.manager.INiapCertManager");
++            intent.setPackage("com.android.niap.cert.service");
++            boolean bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE);
++            if (!bound) {
++                Log.e(TAG, "Failed to bind to cert-manager-system");
++                return null;
++            }
++            try {
++                if (latch.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
++                    sService = serviceHolder[0];
++                    return sService;
++                } else {
++                    Log.e(TAG, "Timeout waiting for cert-manager-system connection");
++                }
++            } catch (InterruptedException e) {
++                Log.e(TAG, "Interrupted waiting for connection", e);
++            }
++            return null;
++        }
++    }
++
++    private String getHostname(Socket socket) {
++        if (socket == null) {
++            return null;
++        }
++        try {
++            // Using reflection or standard socket properties:
++            if (socket.getInetAddress() != null) {
++                return socket.getInetAddress().getHostName();
++            }
++        } catch (Exception e) {
++            Log.e(TAG, "Failed to get hostname from socket", e);
++        }
++        return null;
++    }
++
++    private String getHostname(SSLEngine engine) {
++        if (engine == null) {
++            return null;
++        }
++        return engine.getPeerHost();
++    }
++
++    private String chooseAlias(String[] keyType, Principal[] issuers, String hostname) {
++        if (hostname == null) {
++            return null;
++        }
++        ApplicationConfig appConfig = ApplicationConfig.getDefaultInstance();
++        if (appConfig == null) {
++            return null;
++        }
++        NetworkSecurityConfig config = appConfig.getConfigForHostname(hostname);
++        if (config == null || config.getEstServerUrl() == null) {
++            return null;
++        }
++
++        Context context = getCurrentApplicationContext();
++        if (context == null) {
++            Log.e(TAG, "No app context, cannot check client identity");
++            return null;
++        }
++
++        final INiapCertManager service = getService(context);
++        if (service == null) {
++            Log.e(TAG, "Failed to get cert-manager service");
++            return null;
++        }
++
++        final String alias = hostname;
++        try {
++            if (!service.hasEnrollment(alias)) {
++                Log.i(TAG, "Enrolling client identity via EST for alias: " + alias);
++                int resId = context.getResources().getIdentifier("est_validation_ca", "raw", context.getPackageName());
++                String caPem = null;
++                if (resId != 0) {
++                    try (java.io.InputStream is = context.getResources().openRawResource(resId);
++                         java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream()) {
++                        byte[] buf = new byte[1024];
++                        int read;
++                        while ((read = is.read(buf)) != -1) {
++                            bos.write(buf, 0, read);
++                        }
++                        caPem = bos.toString("UTF-8");
++                    }
++                }
++                final java.util.concurrent.CountDownLatch enrollLatch = new java.util.concurrent.CountDownLatch(1);
++                final String[] errorHolder = new String[1];
++                service.enroll(alias, config.getEstServerUrl(), null, "CN=" + alias,
++                        Collections.<String>emptyList(), "EC", "SHA384withECDSA", caPem, new Bundle(),
++                        new IEnrollmentCallback.Stub() {
++                            @Override
++                            public void onSuccess(byte[] certificateData) {
++                                enrollLatch.countDown();
++                            }
++                            @Override
++                            public void onError(String errorMessage) {
++                                errorHolder[0] = errorMessage;
++                                enrollLatch.countDown();
++                            }
++                        });
++                enrollLatch.await();
++                if (errorHolder[0] != null) {
++                    Log.e(TAG, "EST enrollment failed: " + errorHolder[0]);
++                    return null;
++                }
++                Log.i(TAG, "EST enrollment succeeded for alias: " + alias);
++            }
++            return alias;
++        } catch (Exception e) {
++            Log.e(TAG, "Exception during client identity selection", e);
++        }
++        return null;
++    }
++
++    @Override
++    public String chooseClientAlias(String[] keyType, Principal[] issuers, Socket socket) {
++        String hostname = getHostname(socket);
++        String alias = chooseAlias(keyType, issuers, hostname);
++        if (alias != null) {
++            return alias;
++        }
++        if (mDelegate != null) {
++            return mDelegate.chooseClientAlias(keyType, issuers, socket);
++        }
++        return null;
++    }
++
++    @Override
++    public String chooseEngineClientAlias(String[] keyType, Principal[] issuers, SSLEngine engine) {
++        String hostname = getHostname(engine);
++        String alias = chooseAlias(keyType, issuers, hostname);
++        if (alias != null) {
++            return alias;
++        }
++        if (mDelegate instanceof X509ExtendedKeyManager) {
++            return ((X509ExtendedKeyManager) mDelegate).chooseEngineClientAlias(keyType, issuers, engine);
++        } else if (mDelegate != null) {
++            return mDelegate.chooseClientAlias(keyType, issuers, null);
++        }
++        return null;
++    }
++
++    @Override
++    public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket) {
++        if (mDelegate != null) {
++            return mDelegate.chooseServerAlias(keyType, issuers, socket);
++        }
++        return null;
++    }
++
++    @Override
++    public String chooseEngineServerAlias(String keyType, Principal[] issuers, SSLEngine engine) {
++        if (mDelegate instanceof X509ExtendedKeyManager) {
++            return ((X509ExtendedKeyManager) mDelegate).chooseEngineServerAlias(keyType, issuers, engine);
++        }
++        return null;
++    }
++
++    @Override
++    public X509Certificate[] getCertificateChain(String alias) {
++        Context context = getCurrentApplicationContext();
++        if (context == null) {
++            return mDelegate != null ? mDelegate.getCertificateChain(alias) : null;
++        }
++        INiapCertManager service = getService(context);
++        if (service != null) {
++            try {
++                if (service.hasEnrollment(alias)) {
++                    byte[] certBytes = service.getCertificateData(alias);
++                    if (certBytes != null && certBytes.length > 0) {
++                        CertificateFactory factory = CertificateFactory.getInstance("X.509");
++                        X509Certificate cert = (X509Certificate) factory.generateCertificate(
++                                new java.io.ByteArrayInputStream(certBytes));
++                        return new X509Certificate[] { cert };
++                    }
++                }
++            } catch (Exception e) {
++                Log.e(TAG, "Error fetching certificate chain from service", e);
++            }
++        }
++        if (mDelegate != null) {
++            return mDelegate.getCertificateChain(alias);
++        }
++        return null;
++    }
++
++    @Override
++    public PrivateKey getPrivateKey(final String alias) {
++        Context context = getCurrentApplicationContext();
++        if (context == null) {
++            return mDelegate != null ? mDelegate.getPrivateKey(alias) : null;
++        }
++        final INiapCertManager service = getService(context);
++        if (service != null) {
++            try {
++                if (service.hasEnrollment(alias)) {
++                    X509Certificate[] chain = getCertificateChain(alias);
++                    if (chain != null && chain.length > 0) {
++                        java.security.interfaces.ECPublicKey pubKey =
++                                (java.security.interfaces.ECPublicKey) chain[0].getPublicKey();
++                        RemotePrivateKey.Signer signer = new RemotePrivateKey.Signer() {
++                            @Override
++                            public byte[] sign(byte[] digest) {
++                                try {
++                                    return service.sign(alias, digest);
++                                } catch (Exception e) {
++                                    Log.e(TAG, "Error invoking signing oracle for alias: " + alias, e);
++                                    return null;
++                                }
++                            }
++                        };
++                        return new RemotePrivateKey(alias, pubKey.getParams(), signer);
++                    }
++                }
++            } catch (Exception e) {
++                Log.e(TAG, "Error recreating RemotePrivateKey", e);
++            }
++        }
++        if (mDelegate != null) {
++            return mDelegate.getPrivateKey(alias);
++        }
++        return null;
++    }
++
++    @Override
++    public String[] getClientAliases(String keyType, Principal[] issuers) {
++        if (mDelegate != null) {
++            return mDelegate.getClientAliases(keyType, issuers);
++        }
++        return null;
++    }
++
++    @Override
++    public String[] getServerAliases(String keyType, Principal[] issuers) {
++        if (mDelegate != null) {
++            return mDelegate.getServerAliases(keyType, issuers);
++        }
++        return null;
++    }
++
++    private static Context getCurrentApplicationContext() {
++        try {
++            Class<?> activityThreadClass = Class.forName("android.app.ActivityThread");
++            Method currentApplicationMethod = activityThreadClass.getMethod("currentApplication");
++            return (Context) currentApplicationMethod.invoke(null);
++        } catch (Exception e) {
++            Log.e(TAG, "Failed to retrieve application context via reflection", e);
++            return null;
++        }
++    }
++}
+diff --git a/nsc/src/android/security/net/config/RemotePrivateKey.java b/nsc/src/android/security/net/config/RemotePrivateKey.java
+new file mode 100644
+index 000000000..389977167
+--- /dev/null
++++ b/nsc/src/android/security/net/config/RemotePrivateKey.java
+@@ -0,0 +1,70 @@
++/*
++ * Copyright 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.security.net.config;
++
++import java.security.PrivateKey;
++import java.security.interfaces.ECKey;
++import java.security.spec.ECParameterSpec;
++
++/** @hide */
++public final class RemotePrivateKey implements PrivateKey, ECKey {
++    private static final long serialVersionUID = 1L;
++
++    private final String mAlias;
++    private final ECParameterSpec mParams;
++    private final Signer mSigner;
++
++    /** @hide */
++    public interface Signer {
++        byte[] sign(byte[] digest);
++    }
++
++    /** @hide */
++    public RemotePrivateKey(String alias, ECParameterSpec params, Signer signer) {
++        mAlias = alias;
++        mParams = params;
++        mSigner = signer;
++    }
++
++    public String getAlias() {
++        return mAlias;
++    }
++
++    @Override
++    public String getAlgorithm() {
++        return "EC";
++    }
++
++    @Override
++    public String getFormat() {
++        return null;
++    }
++
++    @Override
++    public byte[] getEncoded() {
++        return null;
++    }
++
++    @Override
++    public ECParameterSpec getParams() {
++        return mParams;
++    }
++
++    public byte[] sign(byte[] digest) {
++        return mSigner.sign(digest);
++    }
++}
+diff --git a/nsc/src/android/security/net/config/RemoteSignatureSpi.java b/nsc/src/android/security/net/config/RemoteSignatureSpi.java
+new file mode 100644
+index 000000000..55da2ce42
+--- /dev/null
++++ b/nsc/src/android/security/net/config/RemoteSignatureSpi.java
+@@ -0,0 +1,88 @@
++/*
++ * Copyright 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.security.net.config;
++
++import java.io.ByteArrayOutputStream;
++import java.security.InvalidKeyException;
++import java.security.PrivateKey;
++import java.security.PublicKey;
++import java.security.SignatureException;
++import java.security.SignatureSpi;
++
++/** @hide */
++public final class RemoteSignatureSpi extends SignatureSpi {
++    private final ByteArrayOutputStream mBuffer = new ByteArrayOutputStream();
++    private RemotePrivateKey mPrivateKey;
++
++    @Override
++    protected void engineInitSign(PrivateKey privateKey) throws InvalidKeyException {
++        if (!(privateKey instanceof RemotePrivateKey)) {
++            throw new InvalidKeyException("RemoteSignatureSpi requires a RemotePrivateKey; got "
++                    + (privateKey != null ? privateKey.getClass().getName() : "null"));
++        }
++        mPrivateKey = (RemotePrivateKey) privateKey;
++        mBuffer.reset();
++    }
++
++    @Override
++    protected void engineInitVerify(PublicKey publicKey) throws InvalidKeyException {
++        throw new UnsupportedOperationException("engineInitVerify not supported");
++    }
++
++    @Override
++    protected void engineUpdate(byte b) throws SignatureException {
++        mBuffer.write(b & 0xFF);
++    }
++
++    @Override
++    protected void engineUpdate(byte[] b, int off, int len) throws SignatureException {
++        mBuffer.write(b, off, len);
++    }
++
++    @Override
++    protected byte[] engineSign() throws SignatureException {
++        if (mPrivateKey == null) {
++            throw new SignatureException("engineSign called before engineInitSign");
++        }
++        byte[] digest = mBuffer.toByteArray();
++        mBuffer.reset();
++        return mPrivateKey.sign(digest);
++    }
++
++    @Override
++    protected boolean engineVerify(byte[] sigBytes) throws SignatureException {
++        throw new UnsupportedOperationException("engineVerify not supported");
++    }
++
++    /**
++     * @deprecated Use engineSetParameter instead.
++     */
++    @Override
++    @Deprecated
++    protected void engineSetParameter(String param, Object value) {
++        throw new UnsupportedOperationException("engineSetParameter not supported");
++    }
++
++    /**
++     * @deprecated Use engineGetParameter instead.
++     */
++    @Override
++    @Deprecated
++    protected Object engineGetParameter(String param) {
++        return null;
++    }
++}
+diff --git a/nsc/src/android/security/net/config/RemoteSigningProvider.java b/nsc/src/android/security/net/config/RemoteSigningProvider.java
+new file mode 100644
+index 000000000..b8f6479e5
+--- /dev/null
++++ b/nsc/src/android/security/net/config/RemoteSigningProvider.java
+@@ -0,0 +1,38 @@
++/*
++ * Copyright 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.security.net.config;
++
++import java.security.Provider;
++
++/** @hide */
++public final class RemoteSigningProvider extends Provider {
++    private static final long serialVersionUID = 1L;
++
++    /** @hide */
++    public RemoteSigningProvider() {
++        super("NiapRemoteSigning", 1.0, "JCA Provider for NIAP remote KeyStore signing");
++        Provider.Service service = new Provider.Service(
++                this, "Signature", "NONEwithECDSA",
++                RemoteSignatureSpi.class.getName(), null, null) {
++            @Override
++            public boolean supportsParameter(Object parameter) {
++                return parameter instanceof RemotePrivateKey;
++            }
++        };
++        putService(service);
++    }
++}
+diff --git a/nsc/src/android/security/net/config/XmlConfigSource.java b/nsc/src/android/security/net/config/XmlConfigSource.java
+index 1e88f5ca2..8cf33335b 100644
+--- a/nsc/src/android/security/net/config/XmlConfigSource.java
++++ b/nsc/src/android/security/net/config/XmlConfigSource.java
+@@ -372,6 +372,15 @@ public class XmlConfigSource implements ConfigSource {
+                     }
+                     builder.addCrlDomains(parseCrlDomains(parser));
+                 }
++            } else if ("est-server".equals(tagName)) {
++                if (configType != CONFIG_BASE && configType != CONFIG_DOMAIN) {
++                    throw new ParserException(
++                            parser,
++                            "est-server not allowed in " + getConfigString(configType));
++                }
++                String estServerUrl = parser.getAttributeValue(null, "url");
++                builder.setEstServerUrl(estServerUrl);
++                XmlUtils.skipCurrentTag(parser);
+             } else if ("domainEncryption".equals(tagName)) {
+                 if (configType != CONFIG_BASE && configType != CONFIG_DOMAIN) {
+                     throw new ParserException(
+diff --git a/nsc/src/com/android/niap/cert/manager/IEnrollmentCallback.aidl b/nsc/src/com/android/niap/cert/manager/IEnrollmentCallback.aidl
+new file mode 100644
+index 000000000..838a45bc4
+--- /dev/null
++++ b/nsc/src/com/android/niap/cert/manager/IEnrollmentCallback.aidl
+@@ -0,0 +1,32 @@
++/*
++ * Copyright 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.niap.cert.manager;
++
++/**
++ * Asynchronous result channel for INiapCertManager.requestCertificate.
++ *
++ * The service invokes exactly one of onSuccess / onError per enrollment.
++ * If the service dies before either is called, the caller-side
++ * IBinder.linkToDeath() hook synthesises an onError.
++ */
++oneway interface IEnrollmentCallback {
++    /** Enrollment completed: certificate is stored and ready to use. */
++    void onSuccess(in byte[] certificateData);
++
++    /** Enrollment failed: [errorMessage] is human-readable diagnostic text. */
++    void onError(String errorMessage);
++}
+diff --git a/nsc/src/com/android/niap/cert/manager/INiapCertManager.aidl b/nsc/src/com/android/niap/cert/manager/INiapCertManager.aidl
+new file mode 100644
+index 000000000..0c8a6f94f
+--- /dev/null
++++ b/nsc/src/com/android/niap/cert/manager/INiapCertManager.aidl
+@@ -0,0 +1,62 @@
++/*
++ * Copyright 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.niap.cert.manager;
++
++import android.os.Bundle;
++import android.os.ParcelFileDescriptor;
++import com.android.niap.cert.manager.IEnrollmentCallback;
++import com.android.niap.cert.manager.IRevocationCallback;
++
++interface INiapCertManager {
++    /**
++     * Async enrollment with callback. Service invokes exactly one of
++     * callback.onSuccess(certData) or callback.onError(message).
++     * Replaces the old polling-based requestCertificate.
++     */
++    void enroll(
++        String alias,
++        String estServerUrl,
++        String authToken,
++        String subjectDn,
++        in List<String> sans,
++        String keyType,
++        String sigAlg,
++        String trustedCaPem,
++        in Bundle validatorConfig,
++        IEnrollmentCallback callback
++    );
++
++    /** Async revocation with callback. */
++    void revoke(String alias, IRevocationCallback callback);
++
++    /** Whether an enrollment for [alias] exists in the service KeyStore. */
++    boolean hasEnrollment(String alias);
++
++    /** Returns DER-encoded leaf certificate for [alias], or empty if none. */
++    byte[] getCertificateData(String alias);
++
++    /**
++     * Signs pre-hashed digest bytes with the key bound to alias (NONEwithECDSA).
++     * The service acts as a signing oracle; callers own the TLS/HTTP flow.
++     */
++    byte[] sign(String alias, in byte[] digestBytes);
++
++    /**
++     * Downloads the CRL from [url] out-of-band and returns a ParcelFileDescriptor.
++     * Exempt from application-level network security policy cleartext blocks.
++     */
++}
+diff --git a/nsc/src/com/android/niap/cert/manager/IRevocationCallback.aidl b/nsc/src/com/android/niap/cert/manager/IRevocationCallback.aidl
+new file mode 100644
+index 000000000..239813717
+--- /dev/null
++++ b/nsc/src/com/android/niap/cert/manager/IRevocationCallback.aidl
+@@ -0,0 +1,29 @@
++/*
++ * Copyright 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.niap.cert.manager;
++
++/**
++ * Asynchronous result channel for INiapCertManager.requestRevocation.
++ *
++ * The service invokes exactly one of onSuccess / onError per revocation.
++ * If the service dies before either is called, the caller-side
++ * IBinder.linkToDeath() hook synthesises an onError.
++ */
++oneway interface IRevocationCallback {
++    void onSuccess();
++    void onError(String errorMessage);
++}
+diff --git a/openjdk/src/main/java/org/conscrypt/Platform.java b/openjdk/src/main/java/org/conscrypt/Platform.java
+index 9f99a80f7..fa413bbb9 100644
+--- a/openjdk/src/main/java/org/conscrypt/Platform.java
++++ b/openjdk/src/main/java/org/conscrypt/Platform.java
+@@ -841,4 +841,8 @@ final public class Platform {
+     public static boolean isSdkGreater(int sdk) {
+         return false;
+     }
++
++    public static javax.net.ssl.X509KeyManager wrapKeyManager(javax.net.ssl.X509KeyManager km) {
++        return km;
++    }
+ }
+diff --git a/platform/src/main/java/org/conscrypt/Platform.java b/platform/src/main/java/org/conscrypt/Platform.java
+index 82d65b12a..36ad78515 100644
+--- a/platform/src/main/java/org/conscrypt/Platform.java
++++ b/platform/src/main/java/org/conscrypt/Platform.java
+@@ -728,4 +728,23 @@ final public class Platform {
+             throw new RuntimeException(e);
+         }
+     }
++
++    public static javax.net.ssl.X509KeyManager wrapKeyManager(javax.net.ssl.X509KeyManager km) {
++        if (km == null) {
++            return null;
++        }
++        try {
++            Class<?> clazz = Class.forName("android.security.net.config.NetworkSecurityKeyManager");
++            if (clazz.isInstance(km)) {
++                return km;
++            }
++            java.lang.reflect.Constructor<?> constructor = clazz.getConstructor(javax.net.ssl.X509KeyManager.class);
++            return (javax.net.ssl.X509KeyManager) constructor.newInstance(km);
++        } catch (ClassNotFoundException e) {
++            return km;
++        } catch (Exception e) {
++            android.util.Log.e("Conscrypt", "Failed to wrap KeyManager", e);
++            return km;
++        }
++    }
+ }
+diff --git a/repackaged/common/src/main/java/com/android/org/conscrypt/SSLParametersImpl.java b/repackaged/common/src/main/java/com/android/org/conscrypt/SSLParametersImpl.java
+index 2a7e18795..cb1463cdb 100644
+--- a/repackaged/common/src/main/java/com/android/org/conscrypt/SSLParametersImpl.java
++++ b/repackaged/common/src/main/java/com/android/org/conscrypt/SSLParametersImpl.java
+@@ -137,12 +137,12 @@ final class SSLParametersImpl implements Cloneable {
+         this.clientSessionContext = clientSessionContext;
+         // initialize key managers
+         if (kms == null) {
+-            x509KeyManager = getDefaultX509KeyManager();
++            x509KeyManager = wrapKeyManager(getDefaultX509KeyManager());
+             // There's no default PSK key manager
+             pskKeyManager = null;
+             spake2PlusKeyManager = null;
+         } else {
+-            x509KeyManager = findFirstX509KeyManager(kms);
++            x509KeyManager = wrapKeyManager(findFirstX509KeyManager(kms));
+             pskKeyManager = findFirstPSKKeyManager(kms);
+             spake2PlusKeyManager = findFirstSpake2PlusKeyManager(kms);
+             if (spake2PlusKeyManager != null) {
+@@ -214,7 +214,7 @@ final class SSLParametersImpl implements Cloneable {
+                               SSLParametersImpl sslParams) {
+         this.clientSessionContext = clientSessionContext;
+         this.serverSessionContext = serverSessionContext;
+-        this.x509KeyManager = x509KeyManager;
++        this.x509KeyManager = wrapKeyManager(x509KeyManager);
+         this.pskKeyManager = pskKeyManager;
+         this.x509TrustManager = x509TrustManager;
+         this.getNetworkSecurityPolicy = getNetworkSecurityPolicyMethod(x509TrustManager);
+@@ -903,4 +903,8 @@ final class SSLParametersImpl implements Cloneable {
+     boolean isSpake() {
+         return spake2PlusKeyManager != null;
+     }
++
++    private static X509KeyManager wrapKeyManager(X509KeyManager km) {
++        return Platform.wrapKeyManager(km);
++    }
+ }
+diff --git a/repackaged/platform/src/main/java/com/android/org/conscrypt/Platform.java b/repackaged/platform/src/main/java/com/android/org/conscrypt/Platform.java
+index 99527a205..d1ed3f9c0 100644
+--- a/repackaged/platform/src/main/java/com/android/org/conscrypt/Platform.java
++++ b/repackaged/platform/src/main/java/com/android/org/conscrypt/Platform.java
+@@ -733,4 +733,23 @@ final public class Platform {
+             throw new RuntimeException(e);
+         }
+     }
++
++    public static javax.net.ssl.X509KeyManager wrapKeyManager(javax.net.ssl.X509KeyManager km) {
++        if (km == null) {
++            return null;
++        }
++        try {
++            Class<?> clazz = Class.forName("android.security.net.config.NetworkSecurityKeyManager");
++            if (clazz.isInstance(km)) {
++                return km;
++            }
++            java.lang.reflect.Constructor<?> constructor = clazz.getConstructor(javax.net.ssl.X509KeyManager.class);
++            return (javax.net.ssl.X509KeyManager) constructor.newInstance(km);
++        } catch (ClassNotFoundException e) {
++            return km;
++        } catch (Exception e) {
++            android.util.Log.e("Conscrypt", "Failed to wrap KeyManager", e);
++            return km;
++        }
++    }
+ }
+-- 
+2.56.1.987.g2ec0ab4260-goog
+
